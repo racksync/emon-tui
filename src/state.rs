@@ -5,6 +5,52 @@ use std::time::Instant;
 use crate::config::Config;
 use crate::homeassistant::{EntityState, HomeAssistant};
 
+/// Tracks which Home Assistant entities are configured/available
+/// Fields are true when the entity is configured in config
+#[derive(Debug, Clone, Default)]
+pub struct EntityAvailability {
+    pub load_current: bool,
+    pub battery_power: bool,
+    pub battery_voltage: bool,
+    pub battery_soc: bool,
+    pub battery_temp: bool,
+    pub battery_current: bool,
+    pub inverter_temp: bool,
+    pub inverter_voltage: bool,
+    pub inverter_frequency: bool,
+    pub inverter_status: bool,
+    pub grid_voltage: bool,
+    pub grid_ct_power: bool,
+    pub load_power_factor: bool,
+    pub grid_power_factor: bool,
+    pub day_battery_charge: bool,
+    pub day_battery_discharge: bool,
+    pub day_grid_import: bool,
+    pub day_grid_export: bool,
+    pub day_load_energy: bool,
+    pub day_pv_energy: bool,
+    pub total_pv_generation: bool,
+    pub remaining_solar: bool,
+    pub dc_transformer_temp: bool,
+    pub radiator_temp: bool,
+    pub essential_power: bool,
+    pub all_time_energy_usage_peak: bool,
+    pub all_time_energy_usage_peak_date: bool,
+    pub all_time_load_peak: bool,
+    pub all_time_pv_power_peak: bool,
+    pub all_time_pv_power_peak_date: bool,
+    pub all_time_pv_yield_peak: bool,
+    pub all_time_pv_yield_peak_date: bool,
+    pub daily_pv_power_peak: bool,
+    pub daily_pv_power_peak_date: bool,
+    pub night_consume: bool,
+    pub pv_forecast_remain: bool,
+    pub pv_forecast_today: bool,
+    pub load_energy_yesterday: bool,
+    pub load_energy_total: bool,
+    pub day_consume: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct PowerData {
     // Core power readings
@@ -13,6 +59,8 @@ pub struct PowerData {
     pub grid_export: f64,
     pub load: f64,
     pub load_current: f64,
+    // Tracks which optional entities are configured
+    pub available: EntityAvailability,
 
     // Battery readings
     pub battery_power: f64,
@@ -113,6 +161,7 @@ impl AppState {
                 grid_export: 0.0,
                 load: 0.0,
                 load_current: 0.0,
+                available: EntityAvailability::default(),
                 battery_power: 0.0,
                 battery_voltage: 0.0,
                 battery_soc: 0.0,
@@ -390,6 +439,105 @@ impl AppState {
             .unwrap_or(0.0);
         let load_val = load.map(|e| self.parse_entity_value(&e)).unwrap_or(0.0);
 
+        // Track entity availability for redaction in UI
+        let available = EntityAvailability {
+            load_current: self.config.home_assistant.entities.load_current.is_some(),
+            battery_power: self.config.home_assistant.entities.battery_power.is_some(),
+            battery_voltage: self.config.home_assistant.entities.battery_voltage.is_some(),
+            battery_soc: self.config.home_assistant.entities.battery_soc.is_some(),
+            battery_temp: self.config.home_assistant.entities.battery_temp.is_some(),
+            battery_current: self.config.home_assistant.entities.battery_current.is_some(),
+            inverter_temp: self.config.home_assistant.entities.inverter_temp.is_some(),
+            inverter_voltage: self.config.home_assistant.entities.inverter_voltage.is_some(),
+            inverter_frequency: self.config.home_assistant.entities.inverter_frequency.is_some(),
+            inverter_status: self.config.home_assistant.entities.inverter_status.is_some(),
+            grid_voltage: self.config.home_assistant.entities.grid_voltage.is_some(),
+            grid_ct_power: self.config.home_assistant.entities.grid_ct_power.is_some(),
+            load_power_factor: self.config.home_assistant.entities.load_power_factor.is_some(),
+            grid_power_factor: self.config.home_assistant.entities.grid_power_factor.is_some(),
+            day_battery_charge: self.config.home_assistant.entities.day_battery_charge.is_some(),
+            day_battery_discharge: self
+                .config
+                .home_assistant
+                .entities
+                .day_battery_discharge
+                .is_some(),
+            day_grid_import: self.config.home_assistant.entities.day_grid_import.is_some(),
+            day_grid_export: self.config.home_assistant.entities.day_grid_export.is_some(),
+            day_load_energy: self.config.home_assistant.entities.day_load_energy.is_some(),
+            day_pv_energy: self.config.home_assistant.entities.day_pv_energy.is_some(),
+            total_pv_generation: self.config.home_assistant.entities.total_pv_generation.is_some(),
+            remaining_solar: self.config.home_assistant.entities.remaining_solar.is_some(),
+            dc_transformer_temp: self
+                .config
+                .home_assistant
+                .entities
+                .dc_transformer_temp
+                .is_some(),
+            radiator_temp: self.config.home_assistant.entities.radiator_temp.is_some(),
+            essential_power: self.config.home_assistant.entities.essential_power.is_some(),
+            all_time_energy_usage_peak: self
+                .config
+                .home_assistant
+                .entities
+                .all_time_energy_usage_peak
+                .is_some(),
+            all_time_energy_usage_peak_date: self
+                .config
+                .home_assistant
+                .entities
+                .all_time_energy_usage_peak_date
+                .is_some(),
+            all_time_load_peak: self.config.home_assistant.entities.all_time_load_peak.is_some(),
+            all_time_pv_power_peak: self
+                .config
+                .home_assistant
+                .entities
+                .all_time_pv_power_peak
+                .is_some(),
+            all_time_pv_power_peak_date: self
+                .config
+                .home_assistant
+                .entities
+                .all_time_pv_power_peak_date
+                .is_some(),
+            all_time_pv_yield_peak: self
+                .config
+                .home_assistant
+                .entities
+                .all_time_pv_yield_peak
+                .is_some(),
+            all_time_pv_yield_peak_date: self
+                .config
+                .home_assistant
+                .entities
+                .all_time_pv_yield_peak_date
+                .is_some(),
+            daily_pv_power_peak: self
+                .config
+                .home_assistant
+                .entities
+                .daily_pv_power_peak
+                .is_some(),
+            daily_pv_power_peak_date: self
+                .config
+                .home_assistant
+                .entities
+                .daily_pv_power_peak_date
+                .is_some(),
+            night_consume: self.config.home_assistant.entities.night_consume.is_some(),
+            pv_forecast_remain: self.config.home_assistant.entities.pv_forecast_remain.is_some(),
+            pv_forecast_today: self.config.home_assistant.entities.pv_forecast_today.is_some(),
+            load_energy_yesterday: self
+                .config
+                .home_assistant
+                .entities
+                .load_energy_yesterday
+                .is_some(),
+            load_energy_total: self.config.home_assistant.entities.load_energy_total.is_some(),
+            day_consume: self.config.home_assistant.entities.day_consume.is_some(),
+        };
+
         let data = PowerData {
             solar: solar_val,
             grid_import: grid_import_val,
@@ -398,6 +546,7 @@ impl AppState {
             load_current: load_current
                 .map(|e| self.parse_entity_value(&e))
                 .unwrap_or(0.0),
+            available,
             battery_power: bat_power
                 .map(|e| self.parse_entity_value(&e))
                 .unwrap_or(0.0),
@@ -464,7 +613,7 @@ impl AppState {
                 .map(|e| self.parse_entity_value(&e))
                 .unwrap_or(0.0),
             all_time_energy_usage_peak_date: stat_energy_usage_peak_date
-                .map(|e| e.state.clone())
+                .map(|e| self.parse_entity_date(&e))
                 .unwrap_or_default(),
             all_time_load_peak: stat_load_peak
                 .map(|e| self.parse_entity_value(&e))
@@ -473,19 +622,19 @@ impl AppState {
                 .map(|e| self.parse_entity_value(&e))
                 .unwrap_or(0.0),
             all_time_pv_power_peak_date: stat_pv_power_peak_date
-                .map(|e| e.state.clone())
+                .map(|e| self.parse_entity_date(&e))
                 .unwrap_or_default(),
             all_time_pv_yield_peak: stat_pv_yield_peak
                 .map(|e| self.parse_entity_value(&e))
                 .unwrap_or(0.0),
             all_time_pv_yield_peak_date: stat_pv_yield_peak_date
-                .map(|e| e.state.clone())
+                .map(|e| self.parse_entity_date(&e))
                 .unwrap_or_default(),
             daily_pv_power_peak: stat_daily_pv_power_peak
                 .map(|e| self.parse_entity_value(&e))
                 .unwrap_or(0.0),
             daily_pv_power_peak_date: stat_daily_pv_power_peak_date
-                .map(|e| e.state.clone())
+                .map(|e| self.parse_entity_date(&e))
                 .unwrap_or_default(),
             load_ratio: {
                 let max_power_w = self
@@ -536,6 +685,17 @@ impl AppState {
 
     fn parse_entity_value(&self, entity: &EntityState) -> f64 {
         entity.state.parse::<f64>().unwrap_or(0.0)
+    }
+
+    /// Parse date string from Home Assistant entity state.
+    /// Returns empty string for invalid states: "unknown", "unavailable", "null", etc.
+    fn parse_entity_date(&self, entity: &EntityState) -> String {
+        let state = entity.state.trim();
+        // Filter out Home Assistant special states that indicate missing/invalid data
+        match state {
+            "" | "unknown" | "unavailable" | "null" | "none" | "None" => String::new(),
+            _ => state.to_string(),
+        }
     }
 
     fn update_max_values(&mut self, data: &PowerData) {
