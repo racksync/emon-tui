@@ -1,12 +1,33 @@
-use anyhow::Result;
+use anyhow::Context;
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use chrono_tz::Tz;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 
-use crate::config::Config;
+use crate::config::{Config, Entities};
 use crate::homeassistant::{EntityState, HomeAssistant};
 
-/// Tracks which Home Assistant entities are configured/available
-/// Fields are true when the entity is configured in config
+/// Hard cap on history entries, enforced after time-based pruning. Protects
+/// against unbounded memory growth if the time-based window ever admits more
+/// entries than expected (e.g. long windows combined with realtime fetches).
+const MAX_HISTORY_ENTRIES: usize = 50_000;
+
+/// Ceiling for the exponential fetch backoff on consecutive failures.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Wall-clock vs monotonic divergence beyond which a sleep/wake (or large
+/// manual clock change) is assumed. Normal frame jitter is milliseconds; a
+/// macOS nap diverges by the full sleep duration.
+const CLOCK_JUMP_THRESHOLD: Duration = Duration::from_secs(5);
+
+/// Tracks which Home Assistant entities are usable for display.
+/// After a fetch, a field is true only when the entity is configured,
+/// present in the fetched state map, and reporting a valid (non-marker)
+/// state. Before the first fetch, flags derive from configuration alone
+/// (see `From<&Entities>`).
 #[derive(Debug, Clone, Default)]
 pub struct EntityAvailability {
     pub load_current: bool,
@@ -18,8 +39,12 @@ pub struct EntityAvailability {
     pub inverter_temp: bool,
     pub inverter_voltage: bool,
     pub inverter_frequency: bool,
+    // Configured but not read by the UI (inverter status shown from PowerData directly).
+    #[allow(dead_code)]
     pub inverter_status: bool,
     pub grid_voltage: bool,
+    // Configured but not read by the UI.
+    #[allow(dead_code)]
     pub grid_ct_power: bool,
     pub load_power_factor: bool,
     pub grid_power_factor: bool,
@@ -30,9 +55,13 @@ pub struct EntityAvailability {
     pub day_load_energy: bool,
     pub day_pv_energy: bool,
     pub total_pv_generation: bool,
+    // Configured but not read by the UI.
+    #[allow(dead_code)]
     pub remaining_solar: bool,
     pub dc_transformer_temp: bool,
     pub radiator_temp: bool,
+    // Configured but not read by the UI.
+    #[allow(dead_code)]
     pub essential_power: bool,
     pub all_time_energy_usage_peak: bool,
     pub all_time_energy_usage_peak_date: bool,
@@ -51,6 +80,109 @@ pub struct EntityAvailability {
     pub day_consume: bool,
 }
 
+impl From<&Entities> for EntityAvailability {
+    /// Derive availability flags from which optional entity ids are configured.
+    /// Used only as the optimistic pre-first-fetch value; after each fetch the
+    /// real availability is computed via `from_states`.
+    fn from(e: &Entities) -> Self {
+        EntityAvailability {
+            load_current: e.load_current.is_some(),
+            battery_power: e.battery_power.is_some(),
+            battery_voltage: e.battery_voltage.is_some(),
+            battery_soc: e.battery_soc.is_some(),
+            battery_temp: e.battery_temp.is_some(),
+            battery_current: e.battery_current.is_some(),
+            inverter_temp: e.inverter_temp.is_some(),
+            inverter_voltage: e.inverter_voltage.is_some(),
+            inverter_frequency: e.inverter_frequency.is_some(),
+            inverter_status: e.inverter_status.is_some(),
+            grid_voltage: e.grid_voltage.is_some(),
+            grid_ct_power: e.grid_ct_power.is_some(),
+            load_power_factor: e.load_power_factor.is_some(),
+            grid_power_factor: e.grid_power_factor.is_some(),
+            day_battery_charge: e.day_battery_charge.is_some(),
+            day_battery_discharge: e.day_battery_discharge.is_some(),
+            day_grid_import: e.day_grid_import.is_some(),
+            day_grid_export: e.day_grid_export.is_some(),
+            day_load_energy: e.day_load_energy.is_some(),
+            day_pv_energy: e.day_pv_energy.is_some(),
+            total_pv_generation: e.total_pv_generation.is_some(),
+            remaining_solar: e.remaining_solar.is_some(),
+            dc_transformer_temp: e.dc_transformer_temp.is_some(),
+            radiator_temp: e.radiator_temp.is_some(),
+            essential_power: e.essential_power.is_some(),
+            all_time_energy_usage_peak: e.all_time_energy_usage_peak.is_some(),
+            all_time_energy_usage_peak_date: e.all_time_energy_usage_peak_date.is_some(),
+            all_time_load_peak: e.all_time_load_peak.is_some(),
+            all_time_pv_power_peak: e.all_time_pv_power_peak.is_some(),
+            all_time_pv_power_peak_date: e.all_time_pv_power_peak_date.is_some(),
+            all_time_pv_yield_peak: e.all_time_pv_yield_peak.is_some(),
+            all_time_pv_yield_peak_date: e.all_time_pv_yield_peak_date.is_some(),
+            daily_pv_power_peak: e.daily_pv_power_peak.is_some(),
+            daily_pv_power_peak_date: e.daily_pv_power_peak_date.is_some(),
+            night_consume: e.night_consume.is_some(),
+            pv_forecast_remain: e.pv_forecast_remain.is_some(),
+            pv_forecast_today: e.pv_forecast_today.is_some(),
+            load_energy_yesterday: e.load_energy_yesterday.is_some(),
+            load_energy_total: e.load_energy_total.is_some(),
+            day_consume: e.day_consume.is_some(),
+        }
+    }
+}
+
+impl EntityAvailability {
+    /// Availability as actually observed in a fetched state map: an entity is
+    /// available only if it is configured, present in the map, and its state
+    /// is not an invalid marker ("unknown", "unavailable", ...). A broken
+    /// sensor therefore redacts to "******" in the UI instead of rendering a
+    /// fake live 0.0.
+    fn from_states(states: &HashMap<String, EntityState>, e: &Entities) -> Self {
+        let on = |id: &Option<String>| live_state(states, id).is_some();
+        EntityAvailability {
+            load_current: on(&e.load_current),
+            battery_power: on(&e.battery_power),
+            battery_voltage: on(&e.battery_voltage),
+            battery_soc: on(&e.battery_soc),
+            battery_temp: on(&e.battery_temp),
+            battery_current: on(&e.battery_current),
+            inverter_temp: on(&e.inverter_temp),
+            inverter_voltage: on(&e.inverter_voltage),
+            inverter_frequency: on(&e.inverter_frequency),
+            inverter_status: on(&e.inverter_status),
+            grid_voltage: on(&e.grid_voltage),
+            grid_ct_power: on(&e.grid_ct_power),
+            load_power_factor: on(&e.load_power_factor),
+            grid_power_factor: on(&e.grid_power_factor),
+            day_battery_charge: on(&e.day_battery_charge),
+            day_battery_discharge: on(&e.day_battery_discharge),
+            day_grid_import: on(&e.day_grid_import),
+            day_grid_export: on(&e.day_grid_export),
+            day_load_energy: on(&e.day_load_energy),
+            day_pv_energy: on(&e.day_pv_energy),
+            total_pv_generation: on(&e.total_pv_generation),
+            remaining_solar: on(&e.remaining_solar),
+            dc_transformer_temp: on(&e.dc_transformer_temp),
+            radiator_temp: on(&e.radiator_temp),
+            essential_power: on(&e.essential_power),
+            all_time_energy_usage_peak: on(&e.all_time_energy_usage_peak),
+            all_time_energy_usage_peak_date: on(&e.all_time_energy_usage_peak_date),
+            all_time_load_peak: on(&e.all_time_load_peak),
+            all_time_pv_power_peak: on(&e.all_time_pv_power_peak),
+            all_time_pv_power_peak_date: on(&e.all_time_pv_power_peak_date),
+            all_time_pv_yield_peak: on(&e.all_time_pv_yield_peak),
+            all_time_pv_yield_peak_date: on(&e.all_time_pv_yield_peak_date),
+            daily_pv_power_peak: on(&e.daily_pv_power_peak),
+            daily_pv_power_peak_date: on(&e.daily_pv_power_peak_date),
+            night_consume: on(&e.night_consume),
+            pv_forecast_remain: on(&e.pv_forecast_remain),
+            pv_forecast_today: on(&e.pv_forecast_today),
+            load_energy_yesterday: on(&e.load_energy_yesterday),
+            load_energy_total: on(&e.load_energy_total),
+            day_consume: on(&e.day_consume),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PowerData {
     // Core power readings
@@ -59,7 +191,7 @@ pub struct PowerData {
     pub grid_export: f64,
     pub load: f64,
     pub load_current: f64,
-    // Tracks which optional entities are configured
+    // Tracks which optional entities are usable for display
     pub available: EntityAvailability,
 
     // Battery readings
@@ -93,7 +225,6 @@ pub struct PowerData {
     pub day_pv_energy: f64,
 
     // Total energy
-    #[allow(dead_code)]
     pub total_pv_generation: f64,
     #[allow(dead_code)]
     pub remaining_solar: f64,
@@ -124,593 +255,114 @@ pub struct PowerData {
     pub load_energy_total: f64,
     pub day_consume: f64,
 
-    #[allow(dead_code)]
     pub timestamp: Instant,
+}
+
+/// Result of one successful fetch: the parsed snapshot plus which configured
+/// entity ids were absent from the `/api/states` response (sorted).
+#[derive(Debug)]
+pub struct FetchOutcome {
+    pub data: PowerData,
+    pub missing: Vec<String>,
+}
+
+/// Control messages from the UI loop to the background fetch task.
+#[derive(Debug)]
+pub enum FetchCommand {
+    /// Immediate one-shot fetch, honored even while paused.
+    Refresh,
+    /// Pause/resume the periodic fetch cadence.
+    SetPaused(bool),
 }
 
 #[derive(Debug)]
 pub struct AppState {
     pub config: Config,
     pub config_path: Option<PathBuf>,
-    pub ha: HomeAssistant,
-    pub history: Vec<PowerData>,
+    pub history: VecDeque<PowerData>,
     pub last_fetch: Option<Instant>,
     pub error: Option<String>,
-    pub max_values: PowerData,
+    /// True once the user dismissed the current error popup with a key press.
+    /// The error itself stays set (the header keeps showing the failure) until
+    /// a successful fetch clears both.
+    pub error_acknowledged: bool,
+    /// Consecutive fetch failures, mirrored from applied fetch results. Zero
+    /// while healthy; drives no logic here (the fetch task keeps its own
+    /// counter for backoff) but lets the UI surface degraded connectivity.
+    pub consecutive_failures: u32,
+    /// Configured entity ids absent from the last successful fetch (sorted).
+    /// Empty when every configured entity was present.
+    pub missing_entities: Vec<String>,
+    /// When true, the periodic fetch loop is skipped (manual `r` refresh still works).
+    pub paused: bool,
+    /// Instant of the last successfully applied fetch. `None` until the first
+    /// success. Drives the staleness indicator (LIVE/SYNC/STALE) in the UI.
+    pub last_update: Option<Instant>,
+    /// When true, the centered keybinding help overlay is shown. Toggled by `?`
+    /// and dismissed by any key press.
+    pub show_help: bool,
 }
 
 impl AppState {
     pub fn new(config: Config, config_path: Option<PathBuf>) -> Self {
-        let ha = HomeAssistant::new(
-            config.home_assistant.url.clone(),
-            config.home_assistant.token.clone(),
-        );
-
-        let history_size = config.home_assistant.get_history_seconds();
-
         Self {
             config,
             config_path,
-            ha,
-            history: Vec::with_capacity(history_size),
+            history: VecDeque::new(),
             last_fetch: None,
             error: None,
-            max_values: PowerData {
-                solar: 0.0,
-                grid_import: 0.0,
-                grid_export: 0.0,
-                load: 0.0,
-                load_current: 0.0,
-                available: EntityAvailability::default(),
-                battery_power: 0.0,
-                battery_voltage: 0.0,
-                battery_soc: 0.0,
-                battery_temp: 0.0,
-                battery_current: 0.0,
-                inverter_temp: 0.0,
-                inverter_voltage: 0.0,
-                inverter_frequency: 0.0,
-                grid_voltage: 0.0,
-                grid_ct_power: 0.0,
-                load_power_factor: 0.0,
-                grid_power_factor: 0.0,
-                day_battery_charge: 0.0,
-                day_battery_discharge: 0.0,
-                day_grid_import: 0.0,
-                day_grid_export: 0.0,
-                day_load_energy: 0.0,
-                day_pv_energy: 0.0,
-                total_pv_generation: 0.0,
-                remaining_solar: 0.0,
-                dc_transformer_temp: 0.0,
-                radiator_temp: 0.0,
-                essential_power: 0.0,
-                all_time_energy_usage_peak: 0.0,
-                all_time_energy_usage_peak_date: String::new(),
-                all_time_load_peak: 0.0,
-                all_time_pv_power_peak: 0.0,
-                all_time_pv_power_peak_date: String::new(),
-                all_time_pv_yield_peak: 0.0,
-                all_time_pv_yield_peak_date: String::new(),
-                daily_pv_power_peak: 0.0,
-                daily_pv_power_peak_date: String::new(),
-                load_ratio: 0.0,
-                night_consume: 0.0,
-                pv_forecast_remain: 0.0,
-                pv_forecast_today: 0.0,
-                load_energy_yesterday: 0.0,
-                load_energy_total: 0.0,
-                day_consume: 0.0,
-                inverter_status: String::from("Unknown"),
-                timestamp: Instant::now(),
-            },
+            error_acknowledged: false,
+            consecutive_failures: 0,
+            missing_entities: Vec::new(),
+            paused: false,
+            last_update: None,
+            show_help: false,
         }
     }
 
-    pub async fn update(&mut self) -> Result<()> {
-        // Core power sensors
-        let solar = self
-            .ha
-            .get_state(&self.config.home_assistant.entities.solar_production)
-            .await;
-        let grid_import = self
-            .ha
-            .get_state(&self.config.home_assistant.entities.grid_import)
-            .await;
-        let grid_export = self
-            .ha
-            .get_state(&self.config.home_assistant.entities.grid_export)
-            .await;
-        let load = self
-            .ha
-            .get_state(&self.config.home_assistant.entities.load_consumption)
-            .await;
+    /// Apply one fetch result delivered by the background task: push history,
+    /// prune the time window, enforce the entry cap, and update the
+    /// error/staleness bookkeeping. Never blocks and never touches the network.
+    pub fn apply(&mut self, result: Result<FetchOutcome, String>) {
+        match result {
+            Ok(outcome) => {
+                self.missing_entities = outcome.missing;
+                self.history.push_back(outcome.data);
 
-        // Load current (optional)
-        let load_current = match &self.config.home_assistant.entities.load_current {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
+                // Prune by elapsed wall-clock time so the window covers the
+                // configured duration regardless of fetch interval, then apply
+                // the hard entry cap as a memory-safety backstop.
+                let max_age =
+                    Duration::from_secs(self.config.home_assistant.get_history_seconds() as u64);
+                prune_expired(&mut self.history, Instant::now(), max_age, |d| d.timestamp);
+                enforce_entry_cap(&mut self.history, MAX_HISTORY_ENTRIES);
 
-        // Battery sensors
-        let bat_power = match &self.config.home_assistant.entities.battery_power {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let bat_voltage = match &self.config.home_assistant.entities.battery_voltage {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let bat_soc = match &self.config.home_assistant.entities.battery_soc {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let bat_temp = match &self.config.home_assistant.entities.battery_temp {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let bat_current = match &self.config.home_assistant.entities.battery_current {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-
-        // Inverter sensors
-        let inv_temp = match &self.config.home_assistant.entities.inverter_temp {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let inv_voltage = match &self.config.home_assistant.entities.inverter_voltage {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let inv_freq = match &self.config.home_assistant.entities.inverter_frequency {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let inv_status = match &self.config.home_assistant.entities.inverter_status {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-
-        // Grid sensors
-        let grid_voltage = match &self.config.home_assistant.entities.grid_voltage {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let grid_ct_power = match &self.config.home_assistant.entities.grid_ct_power {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-
-        // Power factor sensors
-        let load_power_factor = match &self.config.home_assistant.entities.load_power_factor {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let grid_power_factor = match &self.config.home_assistant.entities.grid_power_factor {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-
-        // Daily energy sensors
-        let day_bat_charge = match &self.config.home_assistant.entities.day_battery_charge {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let day_bat_discharge = match &self.config.home_assistant.entities.day_battery_discharge {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let day_grid_imp = match &self.config.home_assistant.entities.day_grid_import {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let day_grid_exp = match &self.config.home_assistant.entities.day_grid_export {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let day_load_ene = match &self.config.home_assistant.entities.day_load_energy {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let day_pv_ene = match &self.config.home_assistant.entities.day_pv_energy {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-
-        // Total energy sensors
-        let total_pv_gen = match &self.config.home_assistant.entities.total_pv_generation {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let remaining_sol = match &self.config.home_assistant.entities.remaining_solar {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-
-        // Temperature sensors
-        let dc_trans_temp = match &self.config.home_assistant.entities.dc_transformer_temp {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let rad_temp = match &self.config.home_assistant.entities.radiator_temp {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-
-        // Essential power
-        let ess_power = match &self.config.home_assistant.entities.essential_power {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-
-        // Statistics sensors
-        let stat_energy_usage_peak = match &self
-            .config
-            .home_assistant
-            .entities
-            .all_time_energy_usage_peak
-        {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let stat_energy_usage_peak_date = match &self
-            .config
-            .home_assistant
-            .entities
-            .all_time_energy_usage_peak_date
-        {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let stat_load_peak = match &self.config.home_assistant.entities.all_time_load_peak {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let stat_pv_power_peak = match &self.config.home_assistant.entities.all_time_pv_power_peak {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let stat_pv_power_peak_date = match &self
-            .config
-            .home_assistant
-            .entities
-            .all_time_pv_power_peak_date
-        {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let stat_pv_yield_peak = match &self.config.home_assistant.entities.all_time_pv_yield_peak {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let stat_pv_yield_peak_date = match &self
-            .config
-            .home_assistant
-            .entities
-            .all_time_pv_yield_peak_date
-        {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let stat_daily_pv_power_peak =
-            match &self.config.home_assistant.entities.daily_pv_power_peak {
-                Some(entity) => self.ha.get_state(entity).await.ok(),
-                None => None,
-            };
-        let stat_daily_pv_power_peak_date =
-            match &self.config.home_assistant.entities.daily_pv_power_peak_date {
-                Some(entity) => self.ha.get_state(entity).await.ok(),
-                None => None,
-            };
-        let stat_night_consume = match &self.config.home_assistant.entities.night_consume {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let stat_pv_forecast_remain = match &self.config.home_assistant.entities.pv_forecast_remain
-        {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let stat_pv_forecast_today = match &self.config.home_assistant.entities.pv_forecast_today {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let stat_load_energy_yesterday =
-            match &self.config.home_assistant.entities.load_energy_yesterday {
-                Some(entity) => self.ha.get_state(entity).await.ok(),
-                None => None,
-            };
-        let stat_load_energy_total = match &self.config.home_assistant.entities.load_energy_total {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-        let stat_day_consume = match &self.config.home_assistant.entities.day_consume {
-            Some(entity) => self.ha.get_state(entity).await.ok(),
-            None => None,
-        };
-
-        let solar_val = solar.map(|e| self.parse_entity_value(&e)).unwrap_or(0.0);
-        let grid_import_val = grid_import
-            .map(|e| self.parse_entity_value(&e))
-            .unwrap_or(0.0);
-        let grid_export_val = grid_export
-            .map(|e| self.parse_entity_value(&e))
-            .unwrap_or(0.0);
-        let load_val = load.map(|e| self.parse_entity_value(&e)).unwrap_or(0.0);
-
-        // Track entity availability for redaction in UI
-        let available = EntityAvailability {
-            load_current: self.config.home_assistant.entities.load_current.is_some(),
-            battery_power: self.config.home_assistant.entities.battery_power.is_some(),
-            battery_voltage: self.config.home_assistant.entities.battery_voltage.is_some(),
-            battery_soc: self.config.home_assistant.entities.battery_soc.is_some(),
-            battery_temp: self.config.home_assistant.entities.battery_temp.is_some(),
-            battery_current: self.config.home_assistant.entities.battery_current.is_some(),
-            inverter_temp: self.config.home_assistant.entities.inverter_temp.is_some(),
-            inverter_voltage: self.config.home_assistant.entities.inverter_voltage.is_some(),
-            inverter_frequency: self.config.home_assistant.entities.inverter_frequency.is_some(),
-            inverter_status: self.config.home_assistant.entities.inverter_status.is_some(),
-            grid_voltage: self.config.home_assistant.entities.grid_voltage.is_some(),
-            grid_ct_power: self.config.home_assistant.entities.grid_ct_power.is_some(),
-            load_power_factor: self.config.home_assistant.entities.load_power_factor.is_some(),
-            grid_power_factor: self.config.home_assistant.entities.grid_power_factor.is_some(),
-            day_battery_charge: self.config.home_assistant.entities.day_battery_charge.is_some(),
-            day_battery_discharge: self
-                .config
-                .home_assistant
-                .entities
-                .day_battery_discharge
-                .is_some(),
-            day_grid_import: self.config.home_assistant.entities.day_grid_import.is_some(),
-            day_grid_export: self.config.home_assistant.entities.day_grid_export.is_some(),
-            day_load_energy: self.config.home_assistant.entities.day_load_energy.is_some(),
-            day_pv_energy: self.config.home_assistant.entities.day_pv_energy.is_some(),
-            total_pv_generation: self.config.home_assistant.entities.total_pv_generation.is_some(),
-            remaining_solar: self.config.home_assistant.entities.remaining_solar.is_some(),
-            dc_transformer_temp: self
-                .config
-                .home_assistant
-                .entities
-                .dc_transformer_temp
-                .is_some(),
-            radiator_temp: self.config.home_assistant.entities.radiator_temp.is_some(),
-            essential_power: self.config.home_assistant.entities.essential_power.is_some(),
-            all_time_energy_usage_peak: self
-                .config
-                .home_assistant
-                .entities
-                .all_time_energy_usage_peak
-                .is_some(),
-            all_time_energy_usage_peak_date: self
-                .config
-                .home_assistant
-                .entities
-                .all_time_energy_usage_peak_date
-                .is_some(),
-            all_time_load_peak: self.config.home_assistant.entities.all_time_load_peak.is_some(),
-            all_time_pv_power_peak: self
-                .config
-                .home_assistant
-                .entities
-                .all_time_pv_power_peak
-                .is_some(),
-            all_time_pv_power_peak_date: self
-                .config
-                .home_assistant
-                .entities
-                .all_time_pv_power_peak_date
-                .is_some(),
-            all_time_pv_yield_peak: self
-                .config
-                .home_assistant
-                .entities
-                .all_time_pv_yield_peak
-                .is_some(),
-            all_time_pv_yield_peak_date: self
-                .config
-                .home_assistant
-                .entities
-                .all_time_pv_yield_peak_date
-                .is_some(),
-            daily_pv_power_peak: self
-                .config
-                .home_assistant
-                .entities
-                .daily_pv_power_peak
-                .is_some(),
-            daily_pv_power_peak_date: self
-                .config
-                .home_assistant
-                .entities
-                .daily_pv_power_peak_date
-                .is_some(),
-            night_consume: self.config.home_assistant.entities.night_consume.is_some(),
-            pv_forecast_remain: self.config.home_assistant.entities.pv_forecast_remain.is_some(),
-            pv_forecast_today: self.config.home_assistant.entities.pv_forecast_today.is_some(),
-            load_energy_yesterday: self
-                .config
-                .home_assistant
-                .entities
-                .load_energy_yesterday
-                .is_some(),
-            load_energy_total: self.config.home_assistant.entities.load_energy_total.is_some(),
-            day_consume: self.config.home_assistant.entities.day_consume.is_some(),
-        };
-
-        let data = PowerData {
-            solar: solar_val,
-            grid_import: grid_import_val,
-            grid_export: grid_export_val,
-            load: load_val,
-            load_current: load_current
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            available,
-            battery_power: bat_power
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            battery_voltage: bat_voltage
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            battery_soc: bat_soc.map(|e| self.parse_entity_value(&e)).unwrap_or(0.0),
-            battery_temp: bat_temp.map(|e| self.parse_entity_value(&e)).unwrap_or(0.0),
-            battery_current: bat_current
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            inverter_temp: inv_temp.map(|e| self.parse_entity_value(&e)).unwrap_or(0.0),
-            inverter_voltage: inv_voltage
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            inverter_frequency: inv_freq.map(|e| self.parse_entity_value(&e)).unwrap_or(0.0),
-            inverter_status: inv_status
-                .map(|e| e.state.clone())
-                .unwrap_or_else(|| "Unknown".to_string()),
-            grid_voltage: grid_voltage
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            grid_ct_power: grid_ct_power
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            load_power_factor: load_power_factor
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            grid_power_factor: grid_power_factor
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            day_battery_charge: day_bat_charge
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            day_battery_discharge: day_bat_discharge
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            day_grid_import: day_grid_imp
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            day_grid_export: day_grid_exp
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            day_load_energy: day_load_ene
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            day_pv_energy: day_pv_ene
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            total_pv_generation: total_pv_gen
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            remaining_solar: remaining_sol
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            dc_transformer_temp: dc_trans_temp
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            radiator_temp: rad_temp.map(|e| self.parse_entity_value(&e)).unwrap_or(0.0),
-            essential_power: ess_power
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            all_time_energy_usage_peak: stat_energy_usage_peak
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            all_time_energy_usage_peak_date: stat_energy_usage_peak_date
-                .map(|e| self.parse_entity_date(&e))
-                .unwrap_or_default(),
-            all_time_load_peak: stat_load_peak
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            all_time_pv_power_peak: stat_pv_power_peak
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            all_time_pv_power_peak_date: stat_pv_power_peak_date
-                .map(|e| self.parse_entity_date(&e))
-                .unwrap_or_default(),
-            all_time_pv_yield_peak: stat_pv_yield_peak
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            all_time_pv_yield_peak_date: stat_pv_yield_peak_date
-                .map(|e| self.parse_entity_date(&e))
-                .unwrap_or_default(),
-            daily_pv_power_peak: stat_daily_pv_power_peak
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            daily_pv_power_peak_date: stat_daily_pv_power_peak_date
-                .map(|e| self.parse_entity_date(&e))
-                .unwrap_or_default(),
-            load_ratio: {
-                let max_power_w = self
-                    .config
-                    .home_assistant
-                    .max_solar_power
-                    .unwrap_or(18000.0);
-                if max_power_w > 0.0 {
-                    (load_val / max_power_w) * 100.0
-                } else {
-                    0.0
-                }
-            },
-            night_consume: stat_night_consume
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            pv_forecast_remain: stat_pv_forecast_remain
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            pv_forecast_today: stat_pv_forecast_today
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            load_energy_yesterday: stat_load_energy_yesterday
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            load_energy_total: stat_load_energy_total
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            day_consume: stat_day_consume
-                .map(|e| self.parse_entity_value(&e))
-                .unwrap_or(0.0),
-            timestamp: Instant::now(),
-        };
-
-        self.update_max_values(&data);
-        self.history.push(data);
-
-        let history_size = self.config.home_assistant.get_history_seconds();
-        if self.history.len() > history_size {
-            self.history.remove(0);
-        }
-
-        self.last_fetch = Some(Instant::now());
-        self.error = None;
-
-        Ok(())
-    }
-
-    fn parse_entity_value(&self, entity: &EntityState) -> f64 {
-        entity.state.parse::<f64>().unwrap_or(0.0)
-    }
-
-    /// Parse date string from Home Assistant entity state.
-    /// Returns empty string for invalid states: "unknown", "unavailable", "null", etc.
-    fn parse_entity_date(&self, entity: &EntityState) -> String {
-        let state = entity.state.trim();
-        // Filter out Home Assistant special states that indicate missing/invalid data
-        match state {
-            "" | "unknown" | "unavailable" | "null" | "none" | "None" => String::new(),
-            _ => state.to_string(),
+                let now = Instant::now();
+                self.last_fetch = Some(now);
+                self.last_update = Some(now);
+                self.error = None;
+                self.error_acknowledged = false;
+                self.consecutive_failures = 0;
+            }
+            Err(message) => {
+                // A previously acknowledged popup stays acknowledged while the
+                // failure streak continues; only a success resets the cycle so
+                // the popup can reappear for the next distinct outage.
+                self.error = Some(message);
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            }
         }
     }
 
-    fn update_max_values(&mut self, data: &PowerData) {
-        self.max_values.solar = self.max_values.solar.max(data.solar);
-        self.max_values.grid_import = self.max_values.grid_import.max(data.grid_import);
-        self.max_values.grid_export = self.max_values.grid_export.max(data.grid_export);
-        self.max_values.load = self.max_values.load.max(data.load);
-    }
-
-    pub fn get_solar_history(&self) -> Vec<f64> {
-        self.history.iter().map(|d| d.solar).collect()
-    }
-
-    pub fn get_history_seconds(&self) -> usize {
-        self.config.home_assistant.get_history_seconds()
+    /// React to a detected sleep/wake clock jump: the chart would otherwise
+    /// splice yesterday's curve seamlessly onto now, and the staleness
+    /// indicator would lie "LIVE" (Instants pause during macOS sleep). Drop
+    /// the history and staleness anchors so the UI shows "connecting..."/STALE
+    /// until the next real fetch.
+    pub fn handle_clock_jump(&mut self) {
+        self.history.clear();
+        self.last_update = None;
+        self.last_fetch = None;
     }
 
     pub fn get_history_duration_display(&self) -> String {
@@ -720,23 +372,711 @@ impl AppState {
     pub fn get_history_time_unit(&self) -> (f64, String, String) {
         self.config.home_assistant.get_history_time_unit()
     }
+}
 
-    pub fn get_load_history(&self) -> Vec<f64> {
-        self.history.iter().map(|d| d.load).collect()
+/// Background fetch loop, spawned once at startup. Owns the HTTP client and a
+/// config clone so the UI loop never awaits the network. Sends every fetch
+/// result over `results`; honors pause/refresh commands from `commands`.
+///
+/// Cadence: the first fetch fires immediately, then every configured interval.
+/// Consecutive failures back off exponentially (capped at 30s) so a down Home
+/// Assistant is not hammered 10x/second in realtime mode. Exits when either
+/// channel closes (the main loop dropped its ends).
+pub async fn run_fetch_loop(
+    ha: Arc<HomeAssistant>,
+    config: Config,
+    mut commands: mpsc::UnboundedReceiver<FetchCommand>,
+    results: mpsc::Sender<Result<FetchOutcome, String>>,
+) {
+    let interval = Duration::from_millis(config.home_assistant.fetch_interval_ms());
+    let mut paused = false;
+    let mut consecutive_failures: u32 = 0;
+    // Last successful snapshot, fed back into the next fetch so required
+    // sensors can hold their last-known-good value while missing/invalid.
+    let mut last_good: Option<PowerData> = None;
+    // Zero delay = fetch immediately at task start.
+    let mut next_delay = Duration::ZERO;
+
+    loop {
+        let fetch_now = tokio::select! {
+            cmd = commands.recv() => match cmd {
+                // Command channel closed: the main loop exited.
+                None => return,
+                Some(FetchCommand::Refresh) => true,
+                Some(FetchCommand::SetPaused(p)) => {
+                    paused = p;
+                    false
+                }
+            },
+            _ = tokio::time::sleep(next_delay), if !paused => true,
+        };
+        if !fetch_now {
+            continue;
+        }
+
+        let result = fetch_power_data(&ha, &config, last_good.as_ref()).await;
+        match &result {
+            Ok(outcome) => {
+                consecutive_failures = 0;
+                last_good = Some(outcome.data.clone());
+            }
+            Err(_) => consecutive_failures = consecutive_failures.saturating_add(1),
+        }
+
+        // Result channel closed: the main loop exited.
+        if results.send(result).await.is_err() {
+            return;
+        }
+
+        next_delay = backoff_delay(interval, consecutive_failures);
+    }
+}
+
+/// Network + parse half of a fetch: one `GET /api/states` request resolved
+/// into a `PowerData` snapshot plus the list of configured-but-absent entity
+/// ids. Needs no `&mut AppState`; errors come back as display strings with
+/// the anyhow context chain preserved.
+///
+/// `prev` is the previous successful snapshot: the four required sensors hold
+/// their last-known-good value when missing or reporting an invalid state
+/// (0.0 only when there is no previous value). Optional sensors resolve to
+/// 0.0/empty and are flagged unavailable, which the UI redacts to "******".
+async fn fetch_power_data(
+    ha: &HomeAssistant,
+    config: &Config,
+    prev: Option<&PowerData>,
+) -> Result<FetchOutcome, String> {
+    let entities = &config.home_assistant.entities;
+    let wanted = configured_entity_ids(entities);
+    let states = ha
+        .get_all_states(&wanted)
+        .await
+        .context("Failed to fetch Home Assistant states")
+        .map_err(|e| format!("{:#}", e))?;
+
+    let missing = unavailable_entities(&states, &wanted);
+
+    let tz = config.home_assistant.timezone();
+    let num = |id: &Option<String>| -> f64 {
+        live_state(&states, id)
+            .map(parse_entity_value)
+            .unwrap_or(0.0)
+    };
+    let date = |id: &Option<String>| -> String {
+        live_state(&states, id)
+            .map(|s| parse_entity_date(s, tz))
+            .unwrap_or_default()
+    };
+    let required = |id: &str, prev_value: Option<f64>| -> f64 {
+        match states
+            .get(id)
+            .map(|s| s.state.as_str())
+            .filter(|s| !is_invalid_state(s))
+        {
+            Some(state) => parse_entity_value(state),
+            None => prev_value.unwrap_or(0.0),
+        }
+    };
+
+    let solar = required(&entities.solar_production, prev.map(|p| p.solar));
+    let grid_import = required(&entities.grid_import, prev.map(|p| p.grid_import));
+    let grid_export = required(&entities.grid_export, prev.map(|p| p.grid_export));
+    let load = required(&entities.load_consumption, prev.map(|p| p.load));
+
+    let max_solar_watts = config.home_assistant.max_solar_watts();
+    let load_ratio = if max_solar_watts > 0.0 {
+        (load / max_solar_watts) * 100.0
+    } else {
+        0.0
+    };
+
+    let data = PowerData {
+        solar,
+        grid_import,
+        grid_export,
+        load,
+        load_current: num(&entities.load_current),
+        available: EntityAvailability::from_states(&states, entities),
+        battery_power: num(&entities.battery_power),
+        battery_voltage: num(&entities.battery_voltage),
+        battery_soc: num(&entities.battery_soc),
+        battery_temp: num(&entities.battery_temp),
+        battery_current: num(&entities.battery_current),
+        inverter_temp: num(&entities.inverter_temp),
+        inverter_voltage: num(&entities.inverter_voltage),
+        inverter_frequency: num(&entities.inverter_frequency),
+        inverter_status: live_state(&states, &entities.inverter_status)
+            .map(str::to_string)
+            .unwrap_or_else(|| "Unknown".to_string()),
+        grid_voltage: num(&entities.grid_voltage),
+        grid_ct_power: num(&entities.grid_ct_power),
+        load_power_factor: num(&entities.load_power_factor),
+        grid_power_factor: num(&entities.grid_power_factor),
+        day_battery_charge: num(&entities.day_battery_charge),
+        day_battery_discharge: num(&entities.day_battery_discharge),
+        day_grid_import: num(&entities.day_grid_import),
+        day_grid_export: num(&entities.day_grid_export),
+        day_load_energy: num(&entities.day_load_energy),
+        day_pv_energy: num(&entities.day_pv_energy),
+        total_pv_generation: num(&entities.total_pv_generation),
+        remaining_solar: num(&entities.remaining_solar),
+        dc_transformer_temp: num(&entities.dc_transformer_temp),
+        radiator_temp: num(&entities.radiator_temp),
+        essential_power: num(&entities.essential_power),
+        all_time_energy_usage_peak: num(&entities.all_time_energy_usage_peak),
+        all_time_energy_usage_peak_date: date(&entities.all_time_energy_usage_peak_date),
+        all_time_load_peak: num(&entities.all_time_load_peak),
+        all_time_pv_power_peak: num(&entities.all_time_pv_power_peak),
+        all_time_pv_power_peak_date: date(&entities.all_time_pv_power_peak_date),
+        all_time_pv_yield_peak: num(&entities.all_time_pv_yield_peak),
+        all_time_pv_yield_peak_date: date(&entities.all_time_pv_yield_peak_date),
+        daily_pv_power_peak: num(&entities.daily_pv_power_peak),
+        daily_pv_power_peak_date: date(&entities.daily_pv_power_peak_date),
+        load_ratio,
+        night_consume: num(&entities.night_consume),
+        pv_forecast_remain: num(&entities.pv_forecast_remain),
+        pv_forecast_today: num(&entities.pv_forecast_today),
+        load_energy_yesterday: num(&entities.load_energy_yesterday),
+        load_energy_total: num(&entities.load_energy_total),
+        day_consume: num(&entities.day_consume),
+        timestamp: Instant::now(),
+    };
+
+    Ok(FetchOutcome { data, missing })
+}
+
+/// Configured entity ids not delivering a usable reading in a fetch: either
+/// absent from the response, or present but reporting an invalid marker state
+/// ("unavailable", "unknown", ...). This is exactly the set the UI redacts to
+/// "******" (optional sensors) or silently holds at last-known-good (the four
+/// required sensors), so the header's unavailable count never disagrees with
+/// what is actually shown — a broken required sensor is surfaced here, not
+/// hidden behind a LIVE badge. The returned ids are sorted for stable display.
+fn unavailable_entities(
+    states: &HashMap<String, EntityState>,
+    wanted: &HashSet<String>,
+) -> Vec<String> {
+    let mut ids: Vec<String> = wanted
+        .iter()
+        .filter(|id| {
+            states
+                .get(id.as_str())
+                .map(|s| s.state.as_str())
+                .filter(|s| !is_invalid_state(s))
+                .is_none()
+        })
+        .cloned()
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Home Assistant marker states meaning "no valid reading" (case-insensitive,
+/// whitespace-trimmed). An entity reporting one of these is treated as
+/// unavailable rather than parsed to a fake 0.0.
+fn is_invalid_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "" | "unknown" | "unavailable" | "none" | "null"
+    )
+}
+
+/// Look up an optional entity id in the fetched state map, returning its raw
+/// state string only when the entity is configured, present in the map, and
+/// carrying a valid (non-marker) state.
+fn live_state<'a>(
+    states: &'a HashMap<String, EntityState>,
+    id: &Option<String>,
+) -> Option<&'a str> {
+    id.as_deref()
+        .and_then(|id| states.get(id))
+        .map(|s| s.state.as_str())
+        .filter(|s| !is_invalid_state(s))
+}
+
+/// Delay before the next fetch: the configured interval while healthy, then
+/// doubling per consecutive failure up to a 30s ceiling — a down Home
+/// Assistant in realtime mode would otherwise be retried 10x/second forever.
+fn backoff_delay(interval: Duration, consecutive_failures: u32) -> Duration {
+    if consecutive_failures == 0 {
+        return interval;
+    }
+    let interval_ms = interval.as_millis().min(u64::MAX as u128) as u64;
+    let factor = 1u64
+        .checked_shl(consecutive_failures.min(63))
+        .unwrap_or(u64::MAX);
+    Duration::from_millis(interval_ms.saturating_mul(factor)).min(MAX_BACKOFF)
+}
+
+/// Decide whether the wall clock and the monotonic clock diverged enough
+/// between two main-loop iterations to indicate a sleep/wake (or a large
+/// manual clock change). `Instant`s pause during macOS sleep, so after a nap
+/// the monotonic delta stays tiny while the wall delta covers the whole nap.
+/// `wall_elapsed` is `Err(d)` when the wall clock moved backwards by `d`.
+pub fn clock_jump_detected(
+    monotonic_elapsed: Duration,
+    wall_elapsed: Result<Duration, Duration>,
+) -> bool {
+    let divergence = match wall_elapsed {
+        Ok(wall) => wall.abs_diff(monotonic_elapsed),
+        // Wall clock went backwards: the total divergence is the backwards
+        // step plus whatever monotonic time actually passed.
+        Err(backwards) => backwards.saturating_add(monotonic_elapsed),
+    };
+    divergence > CLOCK_JUMP_THRESHOLD
+}
+
+/// Parse a Home Assistant numeric entity state into an `f64`.
+/// Any non-numeric state (e.g. "unknown", "unavailable", "") yields `0.0`.
+/// Non-finite values ("NaN", "inf") also yield `0.0` — they would otherwise
+/// poison gauge ratios and chart axis math downstream.
+fn parse_entity_value(state: &str) -> f64 {
+    state
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
+/// Parse a date string from a Home Assistant entity state into a display string.
+/// Returns empty string for invalid states: "unknown", "unavailable", "null", etc.
+/// Attempts to parse common date formats and reformat consistently.
+/// Offset-bearing datetimes are converted to `tz`; naive datetimes are treated
+/// as wall-clock time and reformatted without shifting. Both render as
+/// `%Y-%m-%d %H:%M`; date-only values as `%Y-%m-%d`.
+/// If parsing fails, returns the raw (trimmed) string as-is.
+fn parse_entity_date(state: &str, tz: Tz) -> String {
+    let state = state.trim();
+    // Filter out Home Assistant special states that indicate missing/invalid data
+    let lower = state.to_lowercase();
+    match lower.as_str() {
+        "" | "unknown" | "unavailable" | "null" | "none" | "invalid date" | "invalid" => {
+            return String::new()
+        }
+        _ => {}
     }
 
-    #[allow(dead_code)]
-    pub fn get_grid_import_history(&self) -> Vec<f64> {
-        self.history.iter().map(|d| d.grid_import).collect()
+    // Try RFC 3339 first: covers fractional seconds and both offset styles,
+    // including the "Z" suffix ("+07:00", "+00:00", "Z").
+    if let Ok(dt) = DateTime::parse_from_rfc3339(state) {
+        return dt.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string();
     }
 
-    #[allow(dead_code)]
-    pub fn get_grid_export_history(&self) -> Vec<f64> {
-        self.history.iter().map(|d| d.grid_export).collect()
+    // Space-separated datetime with an explicit offset.
+    if let Ok(dt) = DateTime::parse_from_str(state, "%Y-%m-%d %H:%M:%S%.f%:z") {
+        return dt.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string();
     }
 
-    #[allow(dead_code)]
-    pub fn get_battery_power_history(&self) -> Vec<f64> {
-        self.history.iter().map(|d| d.battery_power).collect()
+    // Naive datetimes (no offset) are wall-clock values in the sensor's own
+    // frame — HA template sensors typically emit local time. Reformat without
+    // shifting; assuming UTC here would displace them by the tz offset.
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(state, "%Y-%m-%dT%H:%M:%S%.f") {
+        return ndt.format("%Y-%m-%d %H:%M").to_string();
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(state, "%Y-%m-%d %H:%M:%S%.f") {
+        return ndt.format("%Y-%m-%d %H:%M").to_string();
+    }
+
+    // Try date-only
+    if let Ok(nd) = NaiveDate::parse_from_str(state, "%Y-%m-%d") {
+        return nd.format("%Y-%m-%d").to_string();
+    }
+
+    // Fallback: return the raw string as-is
+    state.to_string()
+}
+
+/// Collect every configured entity id: the four required sensors plus each
+/// optional sensor that is `Some` in the config. Used to filter the
+/// `/api/states` response down to only the entities the app displays.
+fn configured_entity_ids(entities: &Entities) -> HashSet<String> {
+    let required = [
+        &entities.solar_production,
+        &entities.grid_import,
+        &entities.grid_export,
+        &entities.load_consumption,
+    ];
+    let optional = [
+        &entities.load_current,
+        &entities.battery_power,
+        &entities.battery_voltage,
+        &entities.battery_soc,
+        &entities.battery_temp,
+        &entities.battery_current,
+        &entities.inverter_temp,
+        &entities.inverter_voltage,
+        &entities.inverter_status,
+        &entities.grid_voltage,
+        &entities.grid_ct_power,
+        &entities.inverter_frequency,
+        &entities.load_power_factor,
+        &entities.grid_power_factor,
+        &entities.day_battery_charge,
+        &entities.day_battery_discharge,
+        &entities.day_grid_import,
+        &entities.day_grid_export,
+        &entities.day_load_energy,
+        &entities.day_pv_energy,
+        &entities.total_pv_generation,
+        &entities.remaining_solar,
+        &entities.dc_transformer_temp,
+        &entities.radiator_temp,
+        &entities.essential_power,
+        &entities.all_time_energy_usage_peak,
+        &entities.all_time_energy_usage_peak_date,
+        &entities.all_time_load_peak,
+        &entities.all_time_pv_power_peak,
+        &entities.all_time_pv_power_peak_date,
+        &entities.all_time_pv_yield_peak,
+        &entities.all_time_pv_yield_peak_date,
+        &entities.daily_pv_power_peak,
+        &entities.daily_pv_power_peak_date,
+        &entities.night_consume,
+        &entities.pv_forecast_remain,
+        &entities.pv_forecast_today,
+        &entities.load_energy_yesterday,
+        &entities.load_energy_total,
+        &entities.day_consume,
+    ];
+
+    required
+        .into_iter()
+        .cloned()
+        .chain(optional.into_iter().filter_map(|e| e.clone()))
+        .collect()
+}
+
+/// Drop entries from the front of `items` whose timestamp is older than
+/// `max_age` relative to `now`. Entries are assumed ordered oldest-first, so
+/// this stops at the first still-fresh entry. O(k) in the number of expired
+/// entries. `timestamp` extracts the `Instant` carried by each entry.
+fn prune_expired<T, F: Fn(&T) -> Instant>(
+    items: &mut VecDeque<T>,
+    now: Instant,
+    max_age: Duration,
+    timestamp: F,
+) {
+    while let Some(front) = items.front() {
+        if now.duration_since(timestamp(front)) > max_age {
+            items.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Drop oldest entries until `items` holds at most `max`. Hard safety cap on
+/// top of time-based pruning so history memory is bounded in all cases.
+fn enforce_entry_cap<T>(items: &mut VecDeque<T>, max: usize) {
+    while items.len() > max {
+        items.pop_front();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_entity_value_plain_number() {
+        assert_eq!(parse_entity_value("42"), 42.0);
+        assert_eq!(parse_entity_value("3.5"), 3.5);
+        assert_eq!(parse_entity_value("0"), 0.0);
+    }
+
+    #[test]
+    fn parse_entity_value_negative() {
+        assert_eq!(parse_entity_value("-1234.5"), -1234.5);
+    }
+
+    #[test]
+    fn parse_entity_value_invalid_states_yield_zero() {
+        // Non-numeric states all fall back to 0.0.
+        assert_eq!(parse_entity_value("unavailable"), 0.0);
+        assert_eq!(parse_entity_value("unknown"), 0.0);
+        assert_eq!(parse_entity_value(""), 0.0);
+        assert_eq!(parse_entity_value("abc"), 0.0);
+    }
+
+    #[test]
+    fn parse_entity_value_non_finite_yields_zero() {
+        // NaN/inf parse as valid f64 but would poison gauge ratios and chart
+        // axis loops downstream, so they are filtered to 0.0.
+        assert_eq!(parse_entity_value("NaN"), 0.0);
+        assert_eq!(parse_entity_value("inf"), 0.0);
+        assert_eq!(parse_entity_value("-inf"), 0.0);
+    }
+
+    #[test]
+    fn parse_entity_date_invalid_states_yield_empty() {
+        let tz = chrono_tz::UTC;
+        for s in [
+            "",
+            "unknown",
+            "unavailable",
+            "null",
+            "none",
+            "invalid date",
+            "invalid",
+            "UNKNOWN", // case-insensitive
+        ] {
+            assert_eq!(parse_entity_date(s, tz), "", "state {s:?}");
+        }
+    }
+
+    #[test]
+    fn parse_entity_date_iso8601_with_offset_is_tz_converted() {
+        // 2024-01-01T00:30:00+00:00 in UTC -> Bangkok (+07:00) = 07:30 same day.
+        let tz: Tz = "Asia/Bangkok".parse().unwrap();
+        assert_eq!(
+            parse_entity_date("2024-01-01T00:30:00+00:00", tz),
+            "2024-01-01 07:30"
+        );
+    }
+
+    #[test]
+    fn parse_entity_date_zulu_suffix_is_tz_converted() {
+        // The "Z" offset style must behave the same as "+00:00".
+        let tz: Tz = "Asia/Bangkok".parse().unwrap();
+        assert_eq!(
+            parse_entity_date("2024-01-01T00:30:00Z", tz),
+            "2024-01-01 07:30"
+        );
+    }
+
+    #[test]
+    fn parse_entity_date_naive_is_not_shifted() {
+        // Naive datetimes are wall-clock values (HA template sensors emit
+        // local time) — they must be reformatted, never timezone-shifted.
+        let tz: Tz = "Asia/Bangkok".parse().unwrap();
+        assert_eq!(
+            parse_entity_date("2024-01-01T13:05:00", tz),
+            "2024-01-01 13:05"
+        );
+        assert_eq!(
+            parse_entity_date("2024-01-01 13:05:00", tz),
+            "2024-01-01 13:05"
+        );
+    }
+
+    #[test]
+    fn parse_entity_date_date_only() {
+        let tz = chrono_tz::UTC;
+        assert_eq!(parse_entity_date("2024-03-15", tz), "2024-03-15");
+    }
+
+    #[test]
+    fn parse_entity_date_garbage_passthrough() {
+        let tz = chrono_tz::UTC;
+        // Unrecognized-but-not-special string is returned trimmed, as-is.
+        assert_eq!(parse_entity_date("  not-a-date  ", tz), "not-a-date");
+    }
+
+    #[test]
+    fn prune_expired_drops_only_old_front_entries() {
+        let now = Instant::now();
+        let max_age = Duration::from_secs(10);
+        let mut items: VecDeque<Instant> = VecDeque::new();
+        // Oldest-first: 30s old, 20s old, 5s old, now.
+        items.push_back(now - Duration::from_secs(30));
+        items.push_back(now - Duration::from_secs(20));
+        items.push_back(now - Duration::from_secs(5));
+        items.push_back(now);
+
+        prune_expired(&mut items, now, max_age, |t| *t);
+
+        // The two entries older than 10s are dropped; the 5s and now remain.
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], now - Duration::from_secs(5));
+        assert_eq!(items[1], now);
+    }
+
+    #[test]
+    fn prune_expired_empty_is_noop() {
+        let now = Instant::now();
+        let mut items: VecDeque<Instant> = VecDeque::new();
+        prune_expired(&mut items, now, Duration::from_secs(1), |t| *t);
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn enforce_entry_cap_drops_oldest() {
+        let mut items: VecDeque<u32> = (0..10).collect();
+        enforce_entry_cap(&mut items, 4);
+        assert_eq!(items, VecDeque::from(vec![6, 7, 8, 9]));
+        // Already at/under the cap: no-op.
+        enforce_entry_cap(&mut items, 4);
+        assert_eq!(items.len(), 4);
+    }
+
+    #[test]
+    fn backoff_delay_healthy_uses_interval() {
+        assert_eq!(
+            backoff_delay(Duration::from_millis(100), 0),
+            Duration::from_millis(100)
+        );
+        // Intervals above the failure ceiling are untouched while healthy.
+        assert_eq!(
+            backoff_delay(Duration::from_secs(60), 0),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn backoff_delay_doubles_per_failure_and_caps_at_30s() {
+        let interval = Duration::from_millis(100);
+        assert_eq!(backoff_delay(interval, 1), Duration::from_millis(200));
+        assert_eq!(backoff_delay(interval, 3), Duration::from_millis(800));
+        // 100ms * 2^20 far exceeds the ceiling.
+        assert_eq!(backoff_delay(interval, 20), Duration::from_secs(30));
+        // 5s * 2^3 = 40s, capped to 30s.
+        assert_eq!(
+            backoff_delay(Duration::from_secs(5), 3),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn backoff_delay_huge_failure_counts_do_not_overflow() {
+        assert_eq!(
+            backoff_delay(Duration::from_millis(100), u32::MAX),
+            Duration::from_secs(30)
+        );
+        // Degenerate zero interval stays zero (0 * anything).
+        assert_eq!(backoff_delay(Duration::ZERO, u32::MAX), Duration::ZERO);
+    }
+
+    #[test]
+    fn clock_jump_not_detected_for_normal_frames() {
+        // A 100ms frame with a few ms of scheduling skew.
+        assert!(!clock_jump_detected(
+            Duration::from_millis(100),
+            Ok(Duration::from_millis(105))
+        ));
+        // Identical clocks.
+        assert!(!clock_jump_detected(
+            Duration::from_secs(1),
+            Ok(Duration::from_secs(1))
+        ));
+        // Exactly at the threshold is not yet a jump (strictly greater).
+        assert!(!clock_jump_detected(
+            Duration::ZERO,
+            Ok(Duration::from_secs(5))
+        ));
+    }
+
+    #[test]
+    fn clock_jump_detected_after_sleep_wake() {
+        // Machine slept 2h: the Instant paused (~100ms passed) while the wall
+        // clock advanced the full nap.
+        assert!(clock_jump_detected(
+            Duration::from_millis(100),
+            Ok(Duration::from_secs(7200))
+        ));
+    }
+
+    #[test]
+    fn clock_jump_detected_when_wall_clock_moves_backwards() {
+        // NTP/manual clock set 10 minutes into the past.
+        assert!(clock_jump_detected(
+            Duration::from_millis(100),
+            Err(Duration::from_secs(600))
+        ));
+        // A sub-threshold backwards nudge is tolerated.
+        assert!(!clock_jump_detected(
+            Duration::from_millis(100),
+            Err(Duration::from_secs(2))
+        ));
+    }
+
+    #[test]
+    fn invalid_state_markers_are_case_insensitive() {
+        for s in [
+            "",
+            "  ",
+            "unknown",
+            "Unknown",
+            "UNAVAILABLE",
+            "none",
+            "None",
+            "null",
+            "NULL",
+        ] {
+            assert!(is_invalid_state(s), "state {s:?}");
+        }
+        for s in ["0", "42.5", "-1", "on", "charging"] {
+            assert!(!is_invalid_state(s), "state {s:?}");
+        }
+    }
+
+    #[test]
+    fn live_state_filters_unconfigured_missing_and_invalid() {
+        let mut states: HashMap<String, EntityState> = HashMap::new();
+        states.insert(
+            "sensor.good".to_string(),
+            EntityState {
+                entity_id: "sensor.good".to_string(),
+                state: "42".to_string(),
+            },
+        );
+        states.insert(
+            "sensor.dead".to_string(),
+            EntityState {
+                entity_id: "sensor.dead".to_string(),
+                state: "unavailable".to_string(),
+            },
+        );
+
+        assert_eq!(
+            live_state(&states, &Some("sensor.good".to_string())),
+            Some("42")
+        );
+        // Present but reporting an invalid marker state.
+        assert_eq!(live_state(&states, &Some("sensor.dead".to_string())), None);
+        // Configured but absent from the response.
+        assert_eq!(
+            live_state(&states, &Some("sensor.absent".to_string())),
+            None
+        );
+        // Unconfigured.
+        assert_eq!(live_state(&states, &None), None);
+    }
+
+    #[test]
+    fn unavailable_entities_counts_absent_and_invalid() {
+        let mut states: HashMap<String, EntityState> = HashMap::new();
+        for (id, state) in [
+            ("sensor.good", "42"),
+            ("sensor.dead", "unavailable"),
+            ("sensor.blank", ""),
+        ] {
+            states.insert(
+                id.to_string(),
+                EntityState {
+                    entity_id: id.to_string(),
+                    state: state.to_string(),
+                },
+            );
+        }
+
+        let wanted: HashSet<String> = [
+            "sensor.good",   // present + valid -> usable
+            "sensor.dead",   // present but invalid marker -> unavailable
+            "sensor.blank",  // present but empty -> unavailable
+            "sensor.absent", // configured but missing from response -> unavailable
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        // The good sensor is excluded; the other three are surfaced, sorted.
+        assert_eq!(
+            unavailable_entities(&states, &wanted),
+            vec![
+                "sensor.absent".to_string(),
+                "sensor.blank".to_string(),
+                "sensor.dead".to_string(),
+            ]
+        );
     }
 }

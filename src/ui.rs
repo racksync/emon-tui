@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -9,7 +11,124 @@ use ratatui::{
     Frame,
 };
 
-use crate::state::AppState;
+use crate::state::{AppState, PowerData};
+
+/// Shared palette and text styles. Every repeated color literal in the UI
+/// lives here; one-off accents stay inline at their single use site.
+mod theme {
+    use ratatui::style::{Color, Modifier, Style};
+
+    /// Grey for row labels.
+    pub const LABEL: Color = Color::Rgb(180, 180, 180);
+    /// Mid grey for secondary text (trends, hints, axis styles).
+    pub const DIM: Color = Color::Rgb(150, 150, 150);
+    /// Faint grey for tertiary text (ages, percentages).
+    pub const FAINT: Color = Color::Rgb(120, 120, 120);
+    /// Bright grey for date values, legend text and popup body copy.
+    pub const TEXT: Color = Color::Rgb(200, 200, 200);
+    /// Shared near-black background for bordered cards.
+    pub const CARD_BG: Color = Color::Rgb(5, 5, 10);
+    /// Gold accent: solar series, key hints.
+    pub const GOLD: Color = Color::Rgb(255, 215, 0);
+    /// Light blue accent: load series.
+    pub const BLUE: Color = Color::Rgb(138, 161, 255);
+    /// Cyan-blue accent: informational highlights, battery card.
+    pub const ACCENT: Color = Color::Rgb(100, 200, 255);
+    /// Light green accent: battery series.
+    pub const GREEN: Color = Color::Rgb(100, 255, 100);
+
+    /// Style for row labels.
+    pub fn label() -> Style {
+        Style::default().fg(LABEL)
+    }
+
+    /// Bold white style for primary values.
+    pub fn value() -> Style {
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    /// Style for secondary text.
+    pub fn dim() -> Style {
+        Style::default().fg(DIM)
+    }
+
+    /// Style for tertiary text.
+    pub fn faint() -> Style {
+        Style::default().fg(FAINT)
+    }
+
+    /// Bold style in the given color.
+    pub fn bold(c: Color) -> Style {
+        Style::default().fg(c).add_modifier(Modifier::BOLD)
+    }
+}
+
+/// Standard redaction shown for unconfigured/unavailable sensors.
+const REDACTED: &str = "******";
+
+/// Format an optional sensor reading: runs `f` only when the entity is
+/// configured, otherwise yields the standard redaction string.
+fn fmt_opt(available: bool, f: impl FnOnce() -> String) -> String {
+    if available {
+        f()
+    } else {
+        REDACTED.to_string()
+    }
+}
+
+/// Filter Home Assistant sentinel states out of a raw status string so
+/// "unknown"/"unavailable" are never displayed as if they were real status
+/// text. Case-insensitive; unmatched states pass through trimmed.
+fn filter_status(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_lowercase().as_str() {
+        "" | "unknown" | "unavailable" | "none" | "null" => REDACTED.to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Rounded bordered card with the shared dark background. `title_fg` colors
+/// the bold title; `border_fg` the border (usually the same accent).
+fn card<'a>(title: &'a str, title_fg: Color, border_fg: Color) -> Block<'a> {
+    Block::default()
+        .title(title)
+        .title_style(theme::bold(title_fg))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_fg))
+        .style(Style::default().bg(theme::CARD_BG))
+}
+
+/// Standard two-column row: grey label, bold white value.
+fn kv_row<'a>(label: &'a str, value: &'a str) -> Row<'a> {
+    kv_row_styled(label, value, theme::value())
+}
+
+/// Two-column row with a custom style for the value cell (temperature /
+/// voltage / current warnings, date greys).
+fn kv_row_styled<'a>(label: &'a str, value: &'a str, value_style: Style) -> Row<'a> {
+    Row::new(vec![
+        Span::styled(label, theme::label()),
+        Span::styled(value, value_style),
+    ])
+}
+
+/// Three-column row with a trailing dim trend cell.
+fn kv_trend_row<'a>(label: &'a str, value: &'a str, trend: &'a str) -> Row<'a> {
+    Row::new(vec![
+        Span::styled(label, theme::label()),
+        Span::styled(value, theme::value()),
+        Span::styled(trend, theme::dim()),
+    ])
+}
+
+/// Full-width horizontal divider row for the statistics table.
+fn divider_row<'a>() -> Row<'a> {
+    const RULE: &str = "─────────────────────────────────────────";
+    Row::new(vec![RULE, RULE]).style(Style::default().fg(Color::Rgb(80, 80, 80)))
+}
 
 pub fn render(f: &mut Frame, app: &AppState) {
     let size = f.area();
@@ -41,37 +160,145 @@ pub fn render(f: &mut Frame, app: &AppState) {
     render_charts(f, app, chunks[3]);
     render_footer(f, chunks[4]);
 
-    // Render error popup if there's an error
-    if app.error.is_some() {
+    // Render the error popup only until the user dismisses it. Once
+    // acknowledged the popup hides but `app.error` stays set, so the header
+    // keeps showing the failure state and the last-known-good data behind it
+    // stays visible; a successful fetch clears both.
+    if app.error.is_some() && !app.error_acknowledged {
         render_error_popup(f, app, size);
     }
+
+    // Render help overlay on top of everything else when requested.
+    if app.show_help {
+        render_help_overlay(f, size);
+    }
+}
+
+/// Compute a centered rectangle `width`x`height` within `area`, clamped so it
+/// never exceeds the available space.
+fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+/// Centered overlay listing the real keybindings. Dismissed by any key press.
+fn render_help_overlay(f: &mut Frame, area: Rect) {
+    let key_style = theme::bold(theme::GOLD);
+    let desc_style = Style::default().fg(theme::TEXT);
+
+    let row = |keys: &str, desc: &str| {
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(format!("{:<14}", keys), key_style),
+            Span::styled(desc.to_string(), desc_style),
+        ])
+    };
+
+    let lines = vec![
+        Line::from(""),
+        row("q / Esc / ^C", "Quit"),
+        row("space / p", "Pause / resume polling"),
+        row("r", "Refresh now"),
+        row("?", "Toggle this help"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Press any key to close",
+            theme::dim().add_modifier(Modifier::ITALIC),
+        )),
+    ];
+
+    // Fits within the 60-col minimum terminal width.
+    let popup_area = centered_rect(40, lines.len() as u16 + 2, area);
+
+    let popup = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .title(" HELP ")
+                .title_style(theme::bold(Color::LightCyan))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme::ACCENT))
+                .style(Style::default().bg(Color::Rgb(10, 12, 20))),
+        )
+        .alignment(Alignment::Left);
+
+    f.render_widget(Clear, popup_area);
+    f.render_widget(popup, popup_area);
 }
 
 fn render_header(f: &mut Frame, app: &AppState, area: Rect) {
     use chrono::Utc;
-    use chrono_tz::Tz;
 
-    // Calculate elapsed time with millisecond precision
-    let elapsed_ms = app
+    // Age of the last fetch attempt; "--" until the first one completes so we
+    // never show a bogus placeholder age while still connecting.
+    let update_age_str = app
         .last_fetch
-        .map(|t| t.elapsed().as_millis())
-        .unwrap_or(999000);
-    let elapsed_secs = elapsed_ms as f64 / 1000.0;
+        .map(|t| {
+            let secs = t.elapsed().as_secs_f64();
+            if secs < 1.0 {
+                format!("Update: {:.1}s ago", secs)
+            } else {
+                format!("Update: {:.0}s ago", secs)
+            }
+        })
+        .unwrap_or_else(|| "Update: --".to_string());
+
+    // Staleness thresholds scale with the configured fetch interval:
+    //   LIVE  when age <= 1.5x interval
+    //   SYNC  when age <= 3x interval
+    //   STALE otherwise
+    // The interval is floored at 1s so realtime mode (100ms) does not flap.
+    let interval_ms = app.config.home_assistant.fetch_interval_ms();
+    let stale_base_ms = (interval_ms as u128).max(1000);
 
     let (status_text, status_color) = if app.error.is_some() {
-        ("RECONNECTING", Color::LightYellow)
-    } else if elapsed_ms < 5000 {
-        ("LIVE", Color::LightGreen)
-    } else if elapsed_ms < 10000 {
-        ("SYNC", Color::LightYellow)
+        if app.paused {
+            // Paused means no retry will happen — claiming RECONNECTING
+            // would be a lie. The PAUSED marker is shown alongside.
+            ("ERROR", Color::LightRed)
+        } else {
+            ("RECONNECTING", Color::LightYellow)
+        }
     } else {
-        ("STALE", Color::Gray)
+        match app.last_update {
+            None => ("connecting...", Color::Gray),
+            Some(t) => {
+                let age = t.elapsed().as_millis();
+                if age <= stale_base_ms * 3 / 2 {
+                    ("LIVE", Color::LightGreen)
+                } else if age <= stale_base_ms * 3 {
+                    ("SYNC", Color::LightYellow)
+                } else {
+                    ("STALE", Color::Gray)
+                }
+            }
+        }
     };
 
+    // Human-readable age of the last successful update, shown beside the status.
+    let age_str = app
+        .last_update
+        .map(|t| {
+            let secs = t.elapsed().as_secs_f64();
+            if secs < 1.0 {
+                format!("{:.1}s ago", secs)
+            } else {
+                format!("{:.0}s ago", secs)
+            }
+        })
+        .unwrap_or_default();
+
+    // Non-panicking: a clock before the epoch just freezes the spinner phase.
     let spinner = match (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis()
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
         / 250)
         % 4
     {
@@ -82,29 +309,18 @@ fn render_header(f: &mut Frame, app: &AppState, area: Rect) {
     };
 
     // Get current time in configured timezone with UTC offset format
-    let tz_str = app
-        .config
-        .home_assistant
-        .timezone
-        .as_deref()
-        .unwrap_or("Asia/Bangkok");
-    let tz: Tz = tz_str.parse().unwrap_or(chrono_tz::Asia::Bangkok);
-    let now_utc = Utc::now();
-    let now_local = now_utc.with_timezone(&tz);
+    let tz = app.config.home_assistant.timezone();
+    let now_local = Utc::now().with_timezone(&tz);
 
-    // Format: 2026-01-22 17:30:45 UTC+07
-    let time_str = now_local.format("%Y-%m-%d %H:%M:%S UTC%:z").to_string();
+    // Format: 2026-01-22 17:30:45 ICT
+    let time_str = now_local.format("%Y-%m-%d %H:%M:%S %Z").to_string();
 
-    // Get refresh rate from config
-    let refresh_rate = app
-        .config
-        .home_assistant
-        .fetch_interval_seconds
-        .unwrap_or(5);
-    let refresh_str = if refresh_rate == 0 {
+    // Realtime only when explicitly configured as 0; otherwise show seconds.
+    let is_realtime = app.config.home_assistant.fetch_interval_seconds == Some(0);
+    let refresh_str = if is_realtime {
         "Refresh: realtime".to_string()
     } else {
-        format!("Refresh: {}s", refresh_rate)
+        format!("Refresh: {}s", interval_ms / 1000)
     };
 
     // Build the second line conditionally based on refresh rate
@@ -117,62 +333,71 @@ fn render_header(f: &mut Frame, app: &AppState, area: Rect) {
         second_line_spans.push(Span::raw("  ")); // 2 spaces to align with "Connected to:"
         second_line_spans.push(Span::styled(
             format!("Config: {}", config_path.display()),
-            Style::default()
-                .fg(Color::Rgb(255, 200, 100))
-                .add_modifier(Modifier::BOLD),
+            theme::bold(Color::Rgb(255, 200, 100)),
         ));
     }
 
     second_line_spans.push(Span::raw("    "));
-    second_line_spans.push(Span::styled(
-        "Connected to: ",
-        Style::default().fg(Color::Rgb(150, 150, 150)),
-    ));
+    second_line_spans.push(Span::styled("Connected to: ", theme::dim()));
     second_line_spans.push(Span::styled(
         app.config.home_assistant.url.as_str(),
-        Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
+        theme::value(),
     ));
     second_line_spans.push(Span::raw("  |  "));
     second_line_spans.push(Span::styled(
         &refresh_str,
-        Style::default().fg(Color::Rgb(100, 200, 255)),
+        Style::default().fg(theme::ACCENT),
     ));
 
-    // Only show countdown timer if NOT in realtime mode (refresh_rate != 0)
-    if refresh_rate != 0 {
+    // Only show countdown timer if NOT in realtime mode
+    if !is_realtime {
         second_line_spans.push(Span::raw("  |  "));
-        second_line_spans.push(Span::styled(
-            if elapsed_secs < 1.0 {
-                format!("Update: {:.1}s ago", elapsed_secs)
-            } else {
-                format!("Update: {:.0}s ago", elapsed_secs)
-            },
-            Style::default().fg(Color::Rgb(120, 120, 120)),
+        second_line_spans.push(Span::styled(update_age_str, theme::faint()));
+    }
+
+    let mut first_line_spans = vec![
+        Span::styled("Real-time Energy Monitor", theme::bold(Color::LightCyan)),
+        Span::raw("  "),
+        Span::styled(spinner, Style::default().fg(status_color)),
+        Span::raw(" "),
+        Span::styled(status_text, theme::bold(status_color)),
+    ];
+
+    // Age of the last successful fetch, next to the status indicator.
+    if !age_str.is_empty() {
+        first_line_spans.push(Span::raw("  "));
+        first_line_spans.push(Span::styled(age_str, theme::faint()));
+    }
+
+    // PAUSED marker when the periodic fetch loop is stopped.
+    if app.paused {
+        first_line_spans.push(Span::raw("  "));
+        first_line_spans.push(Span::styled("⏸ PAUSED", theme::bold(Color::LightMagenta)));
+    }
+
+    // Warn when configured sensors aren't delivering a usable reading — absent
+    // from Home Assistant's response (typo'd/removed ids) or reporting an
+    // invalid state ("unavailable"/"unknown"). This covers the required sensors
+    // too, so one silently holding its last-known-good value is surfaced here
+    // rather than hidden behind a LIVE badge. Their values are held/redacted,
+    // never faked to 0.0.
+    let missing_count = app.missing_entities.len();
+    if missing_count > 0 {
+        first_line_spans.push(Span::raw("  "));
+        first_line_spans.push(Span::styled(
+            format!("⚠ {missing_count} sensor(s) unavailable"),
+            theme::bold(Color::LightRed),
         ));
     }
 
+    first_line_spans.push(Span::raw("  |  "));
+    first_line_spans.push(Span::styled(
+        &time_str,
+        Style::default().fg(Color::Rgb(200, 200, 100)),
+    ));
+
     let header = Paragraph::new(vec![
-        Line::from(vec![
-            Span::styled(
-                "Real-time Energy Monitor",
-                Style::default()
-                    .fg(Color::LightCyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(spinner, Style::default().fg(status_color)),
-            Span::raw(" "),
-            Span::styled(
-                status_text,
-                Style::default()
-                    .fg(status_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  |  "),
-            Span::styled(&time_str, Style::default().fg(Color::Rgb(200, 200, 100))),
-        ]),
+        Line::from(first_line_spans),
         Line::from(second_line_spans),
     ])
     .alignment(Alignment::Center);
@@ -180,8 +405,32 @@ fn render_header(f: &mut Frame, app: &AppState, area: Rect) {
     f.render_widget(header, area);
 }
 
+/// Bordered gauge with the shared fill/label styling. Callers clamp the
+/// ratio; the label text is always bold white over the gradient fill.
+fn gauge<'a>(
+    title: &'a str,
+    title_fg: Color,
+    border_fg: Color,
+    fill: Color,
+    ratio: f64,
+    label: String,
+) -> Gauge<'a> {
+    Gauge::default()
+        .block(
+            Block::default()
+                .title(title)
+                .title_style(theme::bold(title_fg))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(border_fg)),
+        )
+        .gauge_style(Style::default().fg(fill).bg(Color::Rgb(20, 20, 20)))
+        .label(Span::styled(label, theme::bold(Color::Rgb(255, 255, 255))))
+        .ratio(ratio)
+}
+
 fn render_main_gauges(f: &mut Frame, app: &AppState, area: Rect) {
-    let latest = app.history.last();
+    let latest = app.history.back();
 
     let gauge_chunks = Layout::default()
         .direction(Direction::Horizontal)
@@ -198,12 +447,16 @@ fn render_main_gauges(f: &mut Frame, app: &AppState, area: Rect) {
     let battery_soc = latest.map(|d| d.battery_soc).unwrap_or(0.0);
     let load_ratio_pct = latest.map(|d| d.load_ratio).unwrap_or(0.0);
 
-    let max_solar = 18000.0; // Fixed 18kW scale
-    let max_load = 18000.0; // Fixed 18kW scale
+    // Both gauges honor the configured scale so the bar fill agrees with the
+    // percentage in the label and the chart Y-axis (previously a hardcoded
+    // 18 kW made a 6 kW system show a third-full bar labeled "100%").
+    let max_power = app.config.home_assistant.max_solar_watts();
 
-    let solar_ratio = (solar_val / max_solar).min(1.0);
-    let load_ratio = (load_val / max_load).min(1.0);
-    let soc_ratio = (battery_soc / 100.0).min(1.0);
+    // Clamp both ends: ratatui's Gauge asserts 0.0..=1.0, and sensors can
+    // legitimately report small negative values (e.g. inverter standby draw).
+    let solar_ratio = (solar_val / max_power).clamp(0.0, 1.0);
+    let load_ratio = (load_val / max_power).clamp(0.0, 1.0);
+    let soc_ratio = (battery_soc / 100.0).clamp(0.0, 1.0);
 
     let solar_label = format!("☀️ {:.1} kW", solar_val / 1000.0);
     let load_label = format!("🏠 {:.1} kW ({:.1}%)", load_val / 1000.0, load_ratio_pct);
@@ -216,209 +469,59 @@ fn render_main_gauges(f: &mut Frame, app: &AppState, area: Rect) {
         format!("🔋 {:.0}%", battery_soc)
     };
 
-    let solar_text_color = get_solar_text_color(solar_ratio); // Dynamic text color
+    let soc_color = get_rainbow_gradient(soc_ratio);
 
-    let solar_gauge = Gauge::default()
-        .block(
-            Block::default()
-                .title(" SOLAR ")
-                .title_style(
-                    Style::default()
-                        .fg(Color::Rgb(255, 215, 0)) // Gold
-                        .add_modifier(Modifier::BOLD),
-                )
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Rgb(255, 200, 0))),
-        )
-        .gauge_style(
-            Style::default()
-                .fg(get_gradient_color(solar_ratio))
-                .bg(Color::Rgb(20, 20, 20)), // Darker background
-        )
-        .percent((solar_ratio * 100.0) as u16)
-        .label(Span::styled(
+    f.render_widget(
+        gauge(
+            " SOLAR ",
+            theme::GOLD,
+            Color::Rgb(255, 200, 0),
+            get_rainbow_gradient(solar_ratio),
+            solar_ratio,
             solar_label,
-            Style::default()
-                .fg(solar_text_color) // Dynamic text color based on background
-                .add_modifier(Modifier::BOLD),
-        ))
-        .ratio(solar_ratio);
-
-    let load_text_color = get_load_text_color(load_ratio); // Dynamic text color
-
-    let load_gauge = Gauge::default()
-        .block(
-            Block::default()
-                .title(" LOAD ")
-                .title_style(
-                    Style::default()
-                        .fg(Color::Rgb(138, 161, 255)) // Light Blue
-                        .add_modifier(Modifier::BOLD),
-                )
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Rgb(100, 140, 255))),
-        )
-        .gauge_style(
-            Style::default()
-                .fg(get_blue_gradient_color(load_ratio))
-                .bg(Color::Rgb(20, 20, 20)), // Darker background
-        )
-        .percent((load_ratio * 100.0) as u16)
-        .label(Span::styled(
+        ),
+        gauge_chunks[0],
+    );
+    f.render_widget(
+        gauge(
+            " LOAD ",
+            theme::BLUE,
+            Color::Rgb(100, 140, 255),
+            get_rainbow_gradient(load_ratio),
+            load_ratio,
             load_label,
-            Style::default()
-                .fg(load_text_color) // Dynamic text color based on background
-                .add_modifier(Modifier::BOLD),
-        ))
-        .ratio(load_ratio);
-
-    let soc_color = get_soc_gradient_color(soc_ratio);
-    let soc_text_color = get_soc_text_color(soc_ratio); // Dynamic text color
-
-    let soc_gauge = Gauge::default()
-        .block(
-            Block::default()
-                .title(" ESS SOC ")
-                .title_style(Style::default().fg(soc_color).add_modifier(Modifier::BOLD))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(soc_color)),
-        )
-        .gauge_style(
-            Style::default().fg(soc_color).bg(Color::Rgb(20, 20, 20)), // Darker background
-        )
-        .percent((soc_ratio * 100.0) as u16)
-        .label(Span::styled(
+        ),
+        gauge_chunks[1],
+    );
+    f.render_widget(
+        gauge(
+            " ESS SOC ",
+            soc_color,
+            soc_color,
+            soc_color,
+            soc_ratio,
             soc_label,
-            Style::default()
-                .fg(soc_text_color) // Dynamic text color based on background
-                .add_modifier(Modifier::BOLD),
-        ))
-        .ratio(soc_ratio);
+        ),
+        gauge_chunks[2],
+    );
+}
 
-    f.render_widget(solar_gauge, gauge_chunks[0]);
-    f.render_widget(load_gauge, gauge_chunks[1]);
-    f.render_widget(soc_gauge, gauge_chunks[2]);
+/// One decimated chart dataset: every `step`-th history entry as
+/// (index, kW) points, indexed by original position so all series and the
+/// x-axis bounds stay aligned.
+fn sampled_kw<F>(history: &VecDeque<PowerData>, step: usize, get: F) -> Vec<(f64, f64)>
+where
+    F: Fn(&PowerData) -> f64,
+{
+    history
+        .iter()
+        .enumerate()
+        .step_by(step)
+        .map(|(i, d)| (i as f64, get(d) / 1000.0))
+        .collect()
 }
 
 fn render_charts(f: &mut Frame, app: &AppState, area: Rect) {
-    let solar_data: Vec<(f64, f64)> = app
-        .get_solar_history()
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| (i as f64, v / 1000.0)) // Convert to kW
-        .collect();
-
-    let load_data: Vec<(f64, f64)> = app
-        .get_load_history()
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| (i as f64, v / 1000.0)) // Convert to kW
-        .collect();
-
-    let battery_data: Vec<(f64, f64)> = app
-        .history
-        .iter()
-        .enumerate()
-        .map(|(i, d)| (i as f64, d.battery_power / 1000.0)) // Convert to kW
-        .collect();
-
-    // Calculate dynamic Y-axis bounds with 2kW steps
-    // Find min value from battery data (for discharge/negative values)
-    let mut min_value = 0.0_f64;
-
-    // Check battery data for negative values (discharge)
-    for (_, y) in &battery_data {
-        if *y < min_value {
-            min_value = *y;
-        }
-    }
-
-    // Round min_value down to nearest 2kW step (for negative values)
-    let min_y = if min_value < 0.0 {
-        (min_value / 2.0).floor() * 2.0
-    } else {
-        0.0
-    };
-
-    // Use max_solar_power from config (in Watts), convert to kW, or default to 20.0 kW
-    let max_power_kw = app
-        .config
-        .home_assistant
-        .max_solar_power
-        .map(|w| w / 1000.0)
-        .unwrap_or(20.0);
-
-    // Round max_power up to nearest 2kW step
-    let max_y = ((max_power_kw / 2.0).ceil() * 2.0).max(2.0);
-
-    // Generate Y-axis labels with 2kW steps
-    let mut y_labels: Vec<Span> = Vec::new();
-    let mut current = min_y;
-    while current <= max_y {
-        y_labels.push(Span::raw(format!("{:.0}", current)));
-        current += 2.0;
-    }
-
-    let history_seconds = app.get_history_seconds();
-    let history_display = app.get_history_duration_display();
-    let (time_value, _time_unit, time_label) = app.get_history_time_unit();
-    let title = format!(" POWER HISTORY ({}) ", history_display);
-
-    let chart = Chart::new(vec![
-        Dataset::default()
-            .marker(ratatui::symbols::Marker::Braille) // Use Braille for better line rendering
-            .graph_type(ratatui::widgets::GraphType::Line)
-            .style(Style::default().fg(Color::Rgb(255, 215, 0))) // Gold
-            .data(&solar_data),
-        Dataset::default()
-            .marker(ratatui::symbols::Marker::Braille) // Use Braille for better line rendering
-            .graph_type(ratatui::widgets::GraphType::Line)
-            .style(Style::default().fg(Color::Rgb(138, 161, 255))) // Light blue
-            .data(&load_data),
-        Dataset::default()
-            .marker(ratatui::symbols::Marker::Braille) // Use Braille for better line rendering
-            .graph_type(ratatui::widgets::GraphType::Line)
-            .style(Style::default().fg(Color::Rgb(100, 255, 100))) // Light green
-            .data(&battery_data),
-    ])
-    .block(
-        Block::default()
-            .title(title)
-            .title_style(
-                Style::default()
-                    .fg(Color::Rgb(255, 180, 100)) // Light orange
-                    .add_modifier(Modifier::BOLD),
-            )
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Rgb(200, 120, 50)))
-            .style(Style::default().bg(Color::Rgb(5, 5, 10))), // Very subtle dark background
-    )
-    .x_axis(
-        Axis::default()
-            .title(time_label)
-            .style(Style::default().fg(Color::Rgb(150, 150, 150)))
-            .bounds([0.0, history_seconds as f64])
-            .labels(vec![
-                Span::raw("0"),
-                Span::raw(format!("{:.1}", time_value * 0.25)),
-                Span::raw(format!("{:.1}", time_value * 0.5)),
-                Span::raw(format!("{:.1}", time_value * 0.75)),
-                Span::raw(format!("{:.1}", time_value)),
-            ]),
-    )
-    .y_axis(
-        Axis::default()
-            .title("Power (kW)")
-            .style(Style::default().fg(Color::Rgb(150, 150, 150)))
-            .bounds([min_y, max_y])
-            .labels(y_labels),
-    )
-    .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
-
     // Split area for chart and legend
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -428,19 +531,137 @@ fn render_charts(f: &mut Frame, app: &AppState, area: Rect) {
         ])
         .split(area);
 
+    // Decimate to at most ~2x the drawable width in points per dataset: the
+    // Braille canvas cannot resolve more, and iterating (or cloning) tens of
+    // thousands of points per 100ms frame is pure waste.
+    let n = app.history.len();
+    let max_points = (chunks[0].width as usize).saturating_mul(2).max(2);
+    let step = n.div_ceil(max_points).max(1);
+
+    let solar_data = sampled_kw(&app.history, step, |d| d.solar);
+    let load_data = sampled_kw(&app.history, step, |d| d.load);
+    let battery_data = sampled_kw(&app.history, step, |d| d.battery_power);
+
+    // Min over the full (undecimated) battery series so a discharge spike
+    // between samples cannot fall below the axis.
+    let min_value = app
+        .history
+        .iter()
+        .map(|d| d.battery_power / 1000.0)
+        .fold(0.0_f64, f64::min);
+
+    // Same configured scale as the gauges, in kW.
+    let max_power_kw = app.config.home_assistant.max_solar_watts() / 1000.0;
+
+    // Round max_power up to nearest 2kW step
+    let max_y = ((max_power_kw / 2.0).ceil() * 2.0).max(2.0);
+
+    // Round min_value down to nearest 2kW step (for negative values), floored
+    // at -max_y: an absurd reading (e.g. -1e18) would otherwise blow up the
+    // axis bounds and make the 2kW label loop below effectively infinite.
+    let min_y = if min_value < 0.0 {
+        ((min_value / 2.0).floor() * 2.0).max(-max_y)
+    } else {
+        0.0
+    };
+
+    // Generate Y-axis labels with 2kW steps
+    let mut y_labels: Vec<Span> = Vec::new();
+    let mut current = min_y;
+    while current <= max_y {
+        y_labels.push(Span::raw(format!("{:.0}", current)));
+        current += 2.0;
+    }
+
+    // Datasets are indexed by entry count (i as f64), so the x-axis must be
+    // bounded by the number of points, not the configured window in seconds.
+    // The buffer is a wall-clock-pruned VecDeque, so entry count no longer
+    // equals history_seconds.
+    let x_max = n.saturating_sub(1).max(1) as f64;
+
+    // The time labels describe the wall-clock span the buffer actually
+    // covers, not the configured window: a freshly started app stretches 10s
+    // of data across the full width, and labeling that "120s" would be a
+    // lie. Within one fetch tick of full coverage the labels match the
+    // configured window exactly, so steady state looks as before.
+    let window_secs = app.config.home_assistant.get_history_seconds() as f64;
+    let covered_secs = match (app.history.front(), app.history.back()) {
+        (Some(first), Some(last)) => last
+            .timestamp
+            .duration_since(first.timestamp)
+            .as_secs_f64()
+            .max(1.0),
+        _ => 1.0,
+    };
+    let interval_secs = app.config.home_assistant.fetch_interval_ms() as f64 / 1000.0;
+    let coverage = if covered_secs + interval_secs >= window_secs {
+        1.0
+    } else {
+        (covered_secs / window_secs.max(1.0)).clamp(0.0, 1.0)
+    };
+
+    let history_display = app.get_history_duration_display();
+    let (time_value, _time_unit, time_label) = app.get_history_time_unit();
+    let label_max = time_value * coverage;
+    let title = format!(" POWER HISTORY ({}) ", history_display);
+
+    let chart = Chart::new(vec![
+        Dataset::default()
+            .marker(ratatui::symbols::Marker::Braille) // Use Braille for better line rendering
+            .graph_type(ratatui::widgets::GraphType::Line)
+            .style(Style::default().fg(theme::GOLD))
+            .data(&solar_data),
+        Dataset::default()
+            .marker(ratatui::symbols::Marker::Braille)
+            .graph_type(ratatui::widgets::GraphType::Line)
+            .style(Style::default().fg(theme::BLUE))
+            .data(&load_data),
+        Dataset::default()
+            .marker(ratatui::symbols::Marker::Braille)
+            .graph_type(ratatui::widgets::GraphType::Line)
+            .style(Style::default().fg(theme::GREEN))
+            .data(&battery_data),
+    ])
+    .block(card(
+        &title,
+        Color::Rgb(255, 180, 100),
+        Color::Rgb(200, 120, 50),
+    ))
+    .x_axis(
+        Axis::default()
+            .title(time_label)
+            .style(theme::dim())
+            .bounds([0.0, x_max])
+            .labels(vec![
+                Span::raw("0"),
+                Span::raw(format!("{:.1}", label_max * 0.25)),
+                Span::raw(format!("{:.1}", label_max * 0.5)),
+                Span::raw(format!("{:.1}", label_max * 0.75)),
+                Span::raw(format!("{:.1}", label_max)),
+            ]),
+    )
+    .y_axis(
+        Axis::default()
+            .title("Power (kW)")
+            .style(theme::dim())
+            .bounds([min_y, max_y])
+            .labels(y_labels),
+    )
+    .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
+
     f.render_widget(chart, chunks[0]);
 
     // Render legend at bottom - more compact and cleaner
     let legend = Paragraph::new(Line::from(vec![
         Span::raw(" "),
-        Span::styled("━", Style::default().fg(Color::Rgb(255, 215, 0))), // Gold line for Solar
-        Span::styled(" Solar", Style::default().fg(Color::Rgb(200, 200, 200)).add_modifier(Modifier::BOLD)),
+        Span::styled("━", Style::default().fg(theme::GOLD)),
+        Span::styled(" Solar", theme::bold(theme::TEXT)),
         Span::raw("   "),
-        Span::styled("━", Style::default().fg(Color::Rgb(138, 161, 255))), // Light blue line for Load
-        Span::styled(" Load", Style::default().fg(Color::Rgb(200, 200, 200)).add_modifier(Modifier::BOLD)),
+        Span::styled("━", Style::default().fg(theme::BLUE)),
+        Span::styled(" Load", theme::bold(theme::TEXT)),
         Span::raw("   "),
-        Span::styled("━", Style::default().fg(Color::Rgb(100, 255, 100))), // Light green line for Battery
-        Span::styled(" Battery", Style::default().fg(Color::Rgb(200, 200, 200)).add_modifier(Modifier::BOLD)),
+        Span::styled("━", Style::default().fg(theme::GREEN)),
+        Span::styled(" Battery", theme::bold(theme::TEXT)),
     ]))
     .alignment(Alignment::Center);
 
@@ -448,42 +669,24 @@ fn render_charts(f: &mut Frame, app: &AppState, area: Rect) {
 }
 
 fn render_footer(f: &mut Frame, area: Rect) {
+    // Honest, compact key hints that fit within the 60-col minimum width.
+    let key_style = theme::bold(theme::GOLD);
+    let label_style = theme::dim();
+    let sep = || Span::styled("  ", label_style);
+
     let footer = Paragraph::new(Line::from(vec![
-        Span::styled(" Press ", Style::default().fg(Color::Rgb(150, 150, 150))),
-        Span::styled(
-            "q",
-            Style::default()
-                .fg(Color::Rgb(255, 100, 100)) // Light red
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            " to quit  |  ",
-            Style::default().fg(Color::Rgb(150, 150, 150)),
-        ),
-        Span::styled(
-            "⚡ Real-time Energy Monitor",
-            Style::default()
-                .fg(Color::Rgb(255, 215, 0))
-                .add_modifier(Modifier::BOLD), // Gold
-        ),
-        Span::styled(
-            "  |  Made with ",
-            Style::default().fg(Color::Rgb(150, 150, 150)),
-        ),
-        Span::styled(
-            "❤️",
-            Style::default().fg(Color::Rgb(255, 100, 100)), // Red heart
-        ),
-        Span::styled(
-            " from Thailand by ",
-            Style::default().fg(Color::Rgb(150, 150, 150)),
-        ),
-        Span::styled(
-            "racksync",
-            Style::default()
-                .fg(Color::Rgb(100, 200, 255)) // Light blue
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::raw(" "),
+        Span::styled("q", key_style),
+        Span::styled(" quit", label_style),
+        sep(),
+        Span::styled("space", key_style),
+        Span::styled(" pause", label_style),
+        sep(),
+        Span::styled("r", key_style),
+        Span::styled(" refresh", label_style),
+        sep(),
+        Span::styled("?", key_style),
+        Span::styled(" help", label_style),
     ]))
     .alignment(Alignment::Center);
 
@@ -525,7 +728,7 @@ fn render_combined_tables(f: &mut Frame, app: &AppState, area: Rect) {
 }
 
 fn render_realtime_power(f: &mut Frame, app: &AppState, area: Rect) {
-    let latest = app.history.last();
+    let latest = app.history.back();
 
     let grid_import_val = latest.map(|d| d.grid_import).unwrap_or(0.0);
     let grid_export_val = latest.map(|d| d.grid_export).unwrap_or(0.0);
@@ -546,39 +749,17 @@ fn render_realtime_power(f: &mut Frame, app: &AppState, area: Rect) {
     let grid_export_str = format!("{:.2} kW", grid_export_val / 1000.0);
 
     let battery_power_available = latest.map(|d| d.available.battery_power).unwrap_or(false);
-    let battery_power_str = if battery_power_available {
+    let battery_power_str = fmt_opt(battery_power_available, || {
         format_battery_power(battery_power, is_floating)
-    } else {
-        "******".to_string()
-    };
+    });
 
     let main_table = Table::new(
         vec![
-            Row::new(vec![
-                Span::styled("  Solar Production", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(solar_val_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-                Span::styled(solar_trend, Style::default().fg(Color::Rgb(150, 150, 150))),
-            ]),
-            Row::new(vec![
-                Span::styled("  Load Consumption", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(load_val_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-                Span::styled(load_trend, Style::default().fg(Color::Rgb(150, 150, 150))),
-            ]),
-            Row::new(vec![
-                Span::styled("  Grid Import", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(grid_import_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-                Span::styled(grid_import_trend, Style::default().fg(Color::Rgb(150, 150, 150))),
-            ]),
-            Row::new(vec![
-                Span::styled("  Grid Export", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(grid_export_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-                Span::styled(grid_export_trend, Style::default().fg(Color::Rgb(150, 150, 150))),
-            ]),
-            Row::new(vec![
-                Span::styled("  Battery Power", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(battery_power_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-                Span::styled("→", Style::default().fg(Color::Rgb(150, 150, 150))),
-            ]),
+            kv_trend_row("  Solar Production", &solar_val_str, solar_trend),
+            kv_trend_row("  Load Consumption", &load_val_str, load_trend),
+            kv_trend_row("  Grid Import", &grid_import_str, grid_import_trend),
+            kv_trend_row("  Grid Export", &grid_export_str, grid_export_trend),
+            kv_trend_row("  Battery Power", &battery_power_str, "→"),
         ],
         &[
             Constraint::Percentage(40),
@@ -586,26 +767,18 @@ fn render_realtime_power(f: &mut Frame, app: &AppState, area: Rect) {
             Constraint::Percentage(25),
         ],
     )
-    .block(
-        Block::default()
-            .title(" REALTIME POWER ")
-            .title_style(
-                Style::default()
-                    .fg(Color::Rgb(100, 200, 255))
-                    .add_modifier(Modifier::BOLD),
-            )
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Rgb(0, 180, 220)))
-            .style(Style::default().bg(Color::Rgb(5, 5, 10))),
-    )
+    .block(card(
+        " REALTIME POWER ",
+        theme::ACCENT,
+        Color::Rgb(0, 180, 220),
+    ))
     .column_spacing(2);
 
     f.render_widget(main_table, area);
 }
 
 fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
-    let latest = app.history.last();
+    let latest = app.history.back();
 
     let battery_voltage = latest.map(|d| d.battery_voltage).unwrap_or(0.0);
     let battery_power = latest.map(|d| d.battery_power).unwrap_or(0.0);
@@ -617,9 +790,13 @@ fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
     let grid_power_factor = latest.map(|d| d.grid_power_factor).unwrap_or(0.0);
     let inverter_temp = latest.map(|d| d.inverter_temp).unwrap_or(0.0);
     let inverter_voltage = latest.map(|d| d.inverter_voltage).unwrap_or(0.0);
-    let inverter_status = latest
-        .map(|d| d.inverter_status.clone())
-        .unwrap_or_else(|| "Unknown".to_string());
+    // The raw HA state is filtered so "unknown"/"unavailable" never show up
+    // as if they were a real inverter status.
+    let inverter_status = filter_status(
+        latest
+            .map(|d| d.inverter_status.as_str())
+            .unwrap_or("Unknown"),
+    );
     let grid_voltage = latest.map(|d| d.grid_voltage).unwrap_or(0.0);
     let inverter_freq = latest.map(|d| d.inverter_frequency).unwrap_or(0.0);
     let dc_trans_temp = latest.map(|d| d.dc_transformer_temp).unwrap_or(0.0);
@@ -629,90 +806,78 @@ fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
     let battery_soc_available = latest.map(|d| d.available.battery_soc).unwrap_or(false);
 
     // Calculate remaining battery capacity if battery_capacity_kwh is configured
-    let battery_soc_str = if battery_soc_available {
+    let battery_soc_str = fmt_opt(battery_soc_available, || {
         if let Some(capacity_kwh) = app.config.home_assistant.battery_capacity_kwh {
             let remaining_kwh = (battery_soc_value / 100.0) * capacity_kwh;
             format!("{:.1}% ({:.2} kWh)", battery_soc_value, remaining_kwh)
         } else {
             format!("{:.1}%", battery_soc_value)
         }
-    } else {
-        "******".to_string()
-    };
+    });
 
     // Check if battery is floating
     let is_floating = is_battery_floating(app, battery_voltage, battery_power);
 
     let battery_voltage_available = latest.map(|d| d.available.battery_voltage).unwrap_or(false);
-    let battery_voltage_str = if battery_voltage_available {
+    let battery_voltage_str = fmt_opt(battery_voltage_available, || {
         if is_floating {
             format!("{:.1} V 🟢FLOAT", battery_voltage)
         } else {
             format!("{:.1} V", battery_voltage)
         }
-    } else {
-        "******".to_string()
-    };
+    });
 
     let battery_current_available = latest.map(|d| d.available.battery_current).unwrap_or(false);
-    let battery_current_str = if battery_current_available {
+    let battery_current_str = fmt_opt(battery_current_available, || {
         format!("{:.1} A", battery_current)
-    } else {
-        "******".to_string()
-    };
+    });
     let load_current_available = latest.map(|d| d.available.load_current).unwrap_or(false);
-    let load_current_str = if load_current_available {
-        format!("{:.1} A", load_current)
-    } else {
-        "******".to_string()
-    };
+    let load_current_str = fmt_opt(load_current_available, || format!("{:.1} A", load_current));
     let load_power_str = format!("{:.2} kW", load_val / 1000.0);
-    let load_power_factor_available = latest.map(|d| d.available.load_power_factor).unwrap_or(false);
-    let load_power_factor_str = if load_power_factor_available {
+    let load_power_factor_available = latest
+        .map(|d| d.available.load_power_factor)
+        .unwrap_or(false);
+    let load_power_factor_str = fmt_opt(load_power_factor_available, || {
         format!("{:.2}", load_power_factor)
-    } else {
-        "******".to_string()
-    };
-    let grid_power_factor_available = latest.map(|d| d.available.grid_power_factor).unwrap_or(false);
-    let grid_power_factor_str = if grid_power_factor_available {
+    });
+    let grid_power_factor_available = latest
+        .map(|d| d.available.grid_power_factor)
+        .unwrap_or(false);
+    let grid_power_factor_str = fmt_opt(grid_power_factor_available, || {
         format!("{:.2}", grid_power_factor)
-    } else {
-        "******".to_string()
-    };
+    });
 
     let battery_temp_available = latest.map(|d| d.available.battery_temp).unwrap_or(false);
-    let battery_temp_str = if battery_temp_available {
-        format!("{:.1} °C", battery_temp)
-    } else {
-        "******".to_string()
-    };
+    let battery_temp_str = fmt_opt(battery_temp_available, || format!("{:.1} °C", battery_temp));
     let inverter_temp_available = latest.map(|d| d.available.inverter_temp).unwrap_or(false);
-    let inverter_temp_str = if inverter_temp_available {
+    let inverter_temp_str = fmt_opt(inverter_temp_available, || {
         format!("{:.1} °C", inverter_temp)
-    } else {
-        "******".to_string()
-    };
-    let inverter_voltage_available = latest.map(|d| d.available.inverter_voltage).unwrap_or(false);
-    let inverter_voltage_str = if inverter_voltage_available {
+    });
+    let inverter_voltage_available = latest
+        .map(|d| d.available.inverter_voltage)
+        .unwrap_or(false);
+    let inverter_voltage_str = fmt_opt(inverter_voltage_available, || {
         format!("{:.1} V", inverter_voltage)
-    } else {
-        "******".to_string()
-    };
+    });
 
     let grid_voltage_available = latest.map(|d| d.available.grid_voltage).unwrap_or(false);
-    let grid_voltage_str = if grid_voltage_available {
-        format!("{:.1} V", grid_voltage)
-    } else {
-        "******".to_string()
-    };
-    let inverter_freq_available = latest.map(|d| d.available.inverter_frequency).unwrap_or(false);
-    let inverter_freq_str = if inverter_freq_available {
+    let grid_voltage_str = fmt_opt(grid_voltage_available, || format!("{:.1} V", grid_voltage));
+    let inverter_freq_available = latest
+        .map(|d| d.available.inverter_frequency)
+        .unwrap_or(false);
+    let inverter_freq_str = fmt_opt(inverter_freq_available, || {
         format!("{:.1} Hz", inverter_freq)
-    } else {
-        "******".to_string()
-    };
-    let dc_trans_temp_str = format!("{:.1} °C", dc_trans_temp);
-    let radiator_temp_str = format!("{:.1} °C", radiator_temp);
+    });
+    let dc_trans_temp_available = latest
+        .map(|d| d.available.dc_transformer_temp)
+        .unwrap_or(false);
+    let dc_trans_temp_str = fmt_opt(dc_trans_temp_available, || {
+        format!("{:.1} °C", dc_trans_temp)
+    });
+    let radiator_temp_available = latest.map(|d| d.available.radiator_temp).unwrap_or(false);
+    let radiator_temp_str = fmt_opt(radiator_temp_available, || {
+        format!("{:.1} °C", radiator_temp)
+    });
 
     // Helper function to get temperature color (white for normal, only warn on high temps)
     let get_temp_color = |temp: f64| -> Color {
@@ -764,166 +929,88 @@ fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
     // Top-left: BATTERY
     let battery_table = Table::new(
         vec![
-            Row::new(vec![
-                Span::styled("  SOC", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(battery_soc_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  Voltage", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(battery_voltage_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  Current", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(battery_current_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  Temperature", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(
-                    &battery_temp_str,
-                    Style::default().fg(get_temp_color(battery_temp)).add_modifier(Modifier::BOLD),
-                ),
-            ]),
+            kv_row("  SOC", &battery_soc_str),
+            kv_row("  Voltage", &battery_voltage_str),
+            kv_row("  Current", &battery_current_str),
+            kv_row_styled(
+                "  Temperature",
+                &battery_temp_str,
+                theme::bold(get_temp_color(battery_temp)),
+            ),
         ],
         &[Constraint::Length(14), Constraint::Min(0)],
     )
-    .block(
-        Block::default()
-            .title(" BATTERY ")
-            .title_style(
-                Style::default()
-                    .fg(Color::Rgb(100, 200, 255))
-                    .add_modifier(Modifier::BOLD),
-            )
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Rgb(100, 200, 255)))
-            .style(Style::default().bg(Color::Rgb(5, 5, 10))),
-    )
+    .block(card(" BATTERY ", theme::ACCENT, theme::ACCENT))
     .column_spacing(3);
 
     // Top-right: LOAD
     let load_table = Table::new(
         vec![
-            Row::new(vec![
-                Span::styled("  Power", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(load_power_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  Voltage", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(
-                    &inverter_voltage_str,
-                    Style::default().fg(get_voltage_color(inverter_voltage)).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Row::new(vec![
-                Span::styled("  Current", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(
-                    &load_current_str,
-                    Style::default().fg(get_current_color(load_current)).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Row::new(vec![
-                Span::styled("  Power Factor", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(load_power_factor_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
+            kv_row("  Power", &load_power_str),
+            kv_row_styled(
+                "  Voltage",
+                &inverter_voltage_str,
+                theme::bold(get_voltage_color(inverter_voltage)),
+            ),
+            kv_row_styled(
+                "  Current",
+                &load_current_str,
+                theme::bold(get_current_color(load_current)),
+            ),
+            kv_row("  Power Factor", &load_power_factor_str),
         ],
         &[Constraint::Length(15), Constraint::Min(0)],
     )
-    .block(
-        Block::default()
-            .title(" LOAD ")
-            .title_style(
-                Style::default()
-                    .fg(Color::Rgb(138, 161, 255))
-                    .add_modifier(Modifier::BOLD),
-            )
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Rgb(138, 161, 255)))
-            .style(Style::default().bg(Color::Rgb(5, 5, 10))),
-    )
+    .block(card(" LOAD ", theme::BLUE, theme::BLUE))
     .column_spacing(3);
 
     // Bottom-left: GRID
     let grid_table = Table::new(
         vec![
-            Row::new(vec![
-                Span::styled("  Voltage", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(
-                    &grid_voltage_str,
-                    Style::default().fg(get_voltage_color(grid_voltage)).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Row::new(vec![
-                Span::styled("  Frequency", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(inverter_freq_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  Power Factor", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(grid_power_factor_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
+            kv_row_styled(
+                "  Voltage",
+                &grid_voltage_str,
+                theme::bold(get_voltage_color(grid_voltage)),
+            ),
+            kv_row("  Frequency", &inverter_freq_str),
+            kv_row("  Power Factor", &grid_power_factor_str),
         ],
         &[Constraint::Length(15), Constraint::Min(0)],
     )
-    .block(
-        Block::default()
-            .title(" GRID ")
-            .title_style(
-                Style::default()
-                    .fg(Color::Rgb(100, 255, 150))
-                    .add_modifier(Modifier::BOLD),
-            )
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Rgb(100, 255, 150)))
-            .style(Style::default().bg(Color::Rgb(5, 5, 10))),
-    )
+    .block(card(
+        " GRID ",
+        Color::Rgb(100, 255, 150),
+        Color::Rgb(100, 255, 150),
+    ))
     .column_spacing(3);
 
     // Bottom-right: INVERTER
     let inverter_table = Table::new(
         vec![
-            Row::new(vec![
-                Span::styled("  Status", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(inverter_status.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  Temperature", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(
-                    &inverter_temp_str,
-                    Style::default().fg(get_temp_color(inverter_temp)).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Row::new(vec![
-                Span::styled("  AC Temp", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(
-                    &radiator_temp_str,
-                    Style::default().fg(get_temp_color(radiator_temp)).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Row::new(vec![
-                Span::styled("  DC Combiner", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(
-                    &dc_trans_temp_str,
-                    Style::default().fg(get_temp_color(dc_trans_temp)).add_modifier(Modifier::BOLD),
-                ),
-            ]),
+            kv_row("  Status", &inverter_status),
+            kv_row_styled(
+                "  Temperature",
+                &inverter_temp_str,
+                theme::bold(get_temp_color(inverter_temp)),
+            ),
+            kv_row_styled(
+                "  AC Temp",
+                &radiator_temp_str,
+                theme::bold(get_temp_color(radiator_temp)),
+            ),
+            kv_row_styled(
+                "  DC Combiner",
+                &dc_trans_temp_str,
+                theme::bold(get_temp_color(dc_trans_temp)),
+            ),
         ],
         &[Constraint::Length(14), Constraint::Min(0)],
     )
-    .block(
-        Block::default()
-            .title(" INVERTER ")
-            .title_style(
-                Style::default()
-                    .fg(Color::Rgb(255, 200, 100))
-                    .add_modifier(Modifier::BOLD),
-            )
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Rgb(255, 200, 100)))
-            .style(Style::default().bg(Color::Rgb(5, 5, 10))),
-    )
+    .block(card(
+        " INVERTER ",
+        Color::Rgb(255, 200, 100),
+        Color::Rgb(255, 200, 100),
+    ))
     .column_spacing(3);
 
     // Render all 4 tables
@@ -934,16 +1021,20 @@ fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
 }
 
 fn render_daily_energy_compact(f: &mut Frame, app: &AppState, area: Rect) {
-    let latest = app.history.last();
+    let latest = app.history.back();
 
     let day_pv = latest.map(|d| d.day_pv_energy).unwrap_or(0.0);
     let day_pv_available = latest.map(|d| d.available.day_pv_energy).unwrap_or(false);
     let day_load = latest.map(|d| d.day_load_energy).unwrap_or(0.0);
     let day_load_available = latest.map(|d| d.available.day_load_energy).unwrap_or(false);
     let day_bat_charge = latest.map(|d| d.day_battery_charge).unwrap_or(0.0);
-    let day_bat_charge_available = latest.map(|d| d.available.day_battery_charge).unwrap_or(false);
+    let day_bat_charge_available = latest
+        .map(|d| d.available.day_battery_charge)
+        .unwrap_or(false);
     let day_bat_discharge = latest.map(|d| d.day_battery_discharge).unwrap_or(0.0);
-    let day_bat_discharge_available = latest.map(|d| d.available.day_battery_discharge).unwrap_or(false);
+    let day_bat_discharge_available = latest
+        .map(|d| d.available.day_battery_discharge)
+        .unwrap_or(false);
     let day_grid_import = latest.map(|d| d.day_grid_import).unwrap_or(0.0);
     let day_grid_import_available = latest.map(|d| d.available.day_grid_import).unwrap_or(false);
     let day_grid_export = latest.map(|d| d.day_grid_export).unwrap_or(0.0);
@@ -952,35 +1043,60 @@ fn render_daily_energy_compact(f: &mut Frame, app: &AppState, area: Rect) {
     // Configurable scale from config, default to 100 kWh
     let max_scale = app.config.home_assistant.max_daily_energy.unwrap_or(100.0);
 
-    let block = Block::default()
-        .title(" DAILY ENERGY TOTALS ")
-        .title_style(
-            Style::default()
-                .fg(Color::Rgb(255, 150, 255))
-                .add_modifier(Modifier::BOLD),
-        )
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Rgb(200, 50, 200)))
-        .style(Style::default().bg(Color::Rgb(5, 5, 10))); // Subtle dark background
+    let block = card(
+        " DAILY ENERGY TOTALS ",
+        Color::Rgb(255, 150, 255),
+        Color::Rgb(200, 50, 200),
+    );
 
     let inner = block.inner(area);
     f.render_widget(block, area);
 
+    // Column widths derived from the card's inner width with saturating math
+    // so nothing can draw past the right border at the 60-col minimum. The
+    // bar shrinks first, then the percentage, then the value column; each
+    // column keeps a 1-cell gap to the next.
+    let label_width = 20u16.min(inner.width);
+    let value_width = 13u16.min(inner.width.saturating_sub(label_width + 1));
+    let pct_width = 6u16.min(inner.width.saturating_sub(label_width + value_width + 2));
+    let bar_width = inner
+        .width
+        .saturating_sub(label_width + value_width + pct_width + 3);
+
     // Render each bar
     let bar_height = 1;
     let items = [
-        ("PV Generation", day_pv, day_pv_available, Color::Rgb(255, 215, 0)),
-        ("Load Consumption", day_load, day_load_available, Color::Rgb(138, 161, 255)),
-        ("Battery Charge", day_bat_charge, day_bat_charge_available, Color::Rgb(100, 255, 100)),
+        ("PV Generation", day_pv, day_pv_available, theme::GOLD),
+        (
+            "Load Consumption",
+            day_load,
+            day_load_available,
+            theme::BLUE,
+        ),
+        (
+            "Battery Charge",
+            day_bat_charge,
+            day_bat_charge_available,
+            theme::GREEN,
+        ),
         (
             "Battery Discharge",
             day_bat_discharge,
             day_bat_discharge_available,
             Color::Rgb(255, 165, 0),
         ),
-        ("Grid Import", day_grid_import, day_grid_import_available, Color::Rgb(255, 100, 100)),
-        ("Grid Export", day_grid_export, day_grid_export_available, Color::Rgb(100, 200, 255)),
+        (
+            "Grid Import",
+            day_grid_import,
+            day_grid_import_available,
+            Color::Rgb(255, 100, 100),
+        ),
+        (
+            "Grid Export",
+            day_grid_export,
+            day_grid_export_available,
+            theme::ACCENT,
+        ),
     ];
 
     for (idx, (label, value, available, color)) in items.iter().enumerate() {
@@ -989,59 +1105,63 @@ fn render_daily_energy_compact(f: &mut Frame, app: &AppState, area: Rect) {
             break;
         }
 
-        // Calculate bar width (leave space for label and value)
-        let label_width = 20; // Width for label
-        let value_width = 13; // Width for value display
-        let pct_width = 6; // Width for percentage display
-        let available_width = inner.width.saturating_sub(label_width + value_width + pct_width + 3);
-
-        // Scale bar based on configurable max_daily_energy range
+        // Scale bar based on configurable max_daily_energy range. Non-finite
+        // ratios (max_scale 0/invalid) collapse to an empty bar.
         let normalized_value = if *available {
-            (value / max_scale).min(1.0) // Cap at 100%
+            let ratio = (value / max_scale).min(1.0);
+            if ratio.is_finite() {
+                ratio
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
-        let filled_bar_width = (normalized_value * available_width as f64) as u16;
+        let filled_bar_width = (normalized_value * bar_width as f64) as u16;
         let percentage = if *available {
             (value / max_scale) * 100.0
         } else {
             0.0
         };
-        let value_str = if *available {
-            format!("{:>6.2} kWh", value)
-        } else {
-            "******".to_string()
-        };
+        let value_str = fmt_opt(*available, || format!("{:>6.2} kWh", value));
 
         // Render label (right-aligned) with dimmed color for better hierarchy
-        let label_area = Rect::new(inner.x, y, label_width, bar_height);
-        let label_text =
-            Paragraph::new(format!("{:>18} │", label)).style(Style::default().fg(Color::Rgb(180, 180, 180)));
-        f.render_widget(label_text, label_area);
+        if label_width > 0 {
+            let label_area = Rect::new(inner.x, y, label_width, bar_height);
+            let label_text = Paragraph::new(format!("{:>18} │", label)).style(theme::label());
+            f.render_widget(label_text, label_area);
+        }
 
         // Render value with bright color
-        let value_area = Rect::new(inner.x + label_width + 1, y, value_width, bar_height);
-        let value_text =
-            Paragraph::new(value_str.to_string()).style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD));
-        f.render_widget(value_text, value_area);
+        if value_width > 0 {
+            let value_area = Rect::new(inner.x + label_width + 1, y, value_width, bar_height);
+            let value_text = Paragraph::new(value_str).style(theme::value());
+            f.render_widget(value_text, value_area);
+        }
 
-        // Render percentage in dimmed color
-        let pct_area = Rect::new(inner.x + label_width + value_width + 2, y, pct_width, bar_height);
-        let pct_text = Paragraph::new(if *available {
-            format!("{:>5.0}%", percentage)
-        } else {
-            "******".to_string()
-        }).style(Style::default().fg(Color::Rgb(120, 120, 120)));
-        f.render_widget(pct_text, pct_area);
-
-        // Render background bar (full scale, low opacity - using darker version of color)
-        if available_width > 0 {
-            let bg_bar_area = Rect::new(
-                inner.x + label_width + value_width + pct_width + 3,
+        // Render percentage in dimmed color. A non-finite percentage (bad
+        // max_daily_energy) renders as the redaction, never "inf%"/"NaN%".
+        if pct_width > 0 {
+            let pct_area = Rect::new(
+                inner.x + label_width + value_width + 2,
                 y,
-                available_width,
+                pct_width,
                 bar_height,
             );
+            let pct_str = if *available && percentage.is_finite() {
+                format!("{:>5.0}%", percentage)
+            } else {
+                REDACTED.to_string()
+            };
+            let pct_text = Paragraph::new(pct_str).style(theme::faint());
+            f.render_widget(pct_text, pct_area);
+        }
+
+        let bar_x_start = inner.x + label_width + value_width + pct_width + 3;
+
+        // Render background bar (full scale, low opacity - using darker version of color)
+        if bar_width > 0 {
+            let bg_bar_area = Rect::new(bar_x_start, y, bar_width, bar_height);
 
             // Create dimmed version of the color (reduce RGB values by ~80% for low opacity effect)
             let dim_color = match color {
@@ -1055,8 +1175,6 @@ fn render_daily_energy_compact(f: &mut Frame, app: &AppState, area: Rect) {
 
         // Render filled bar with gradient (actual value, full brightness)
         if filled_bar_width > 0 {
-            let bar_x_start = inner.x + label_width + value_width + pct_width + 3;
-
             // Create gradient by dividing bar into segments
             let gradient_steps = filled_bar_width.min(10); // Max 10 steps for performance
             let step_width = filled_bar_width as f64 / gradient_steps as f64;
@@ -1083,116 +1201,96 @@ fn render_daily_energy_compact(f: &mut Frame, app: &AppState, area: Rect) {
 }
 
 fn render_reserved_space(f: &mut Frame, app: &AppState, area: Rect) {
-    let latest = app.history.last();
+    let latest = app.history.back();
 
     // Get values and availability
     let total_pv_gen = latest.map(|d| d.total_pv_generation).unwrap_or(0.0);
-    let total_pv_gen_available = latest.map(|d| d.available.total_pv_generation).unwrap_or(false);
+    let total_pv_gen_available = latest
+        .map(|d| d.available.total_pv_generation)
+        .unwrap_or(false);
 
     let all_time_energy_peak = latest.map(|d| d.all_time_energy_usage_peak).unwrap_or(0.0);
-    let all_time_energy_peak_available = latest.map(|d| d.available.all_time_energy_usage_peak).unwrap_or(false);
-    let all_time_energy_peak_date = latest
-        .map(|d| d.all_time_energy_usage_peak_date.as_str())
-        .unwrap_or("N/A");
-    let all_time_energy_peak_date_available = latest.map(|d| d.available.all_time_energy_usage_peak_date).unwrap_or(false);
+    let all_time_energy_peak_available = latest
+        .map(|d| d.available.all_time_energy_usage_peak)
+        .unwrap_or(false);
+    let all_time_energy_peak_date_available = latest
+        .map(|d| d.available.all_time_energy_usage_peak_date)
+        .unwrap_or(false);
 
     let all_time_load_peak = latest.map(|d| d.all_time_load_peak).unwrap_or(0.0);
-    let all_time_load_peak_available = latest.map(|d| d.available.all_time_load_peak).unwrap_or(false);
+    let all_time_load_peak_available = latest
+        .map(|d| d.available.all_time_load_peak)
+        .unwrap_or(false);
 
     let all_time_pv_power_peak = latest.map(|d| d.all_time_pv_power_peak).unwrap_or(0.0);
-    let all_time_pv_power_peak_available = latest.map(|d| d.available.all_time_pv_power_peak).unwrap_or(false);
-    let all_time_pv_power_peak_date = latest
-        .map(|d| d.all_time_pv_power_peak_date.as_str())
-        .unwrap_or("N/A");
-    let all_time_pv_power_peak_date_available = latest.map(|d| d.available.all_time_pv_power_peak_date).unwrap_or(false);
+    let all_time_pv_power_peak_available = latest
+        .map(|d| d.available.all_time_pv_power_peak)
+        .unwrap_or(false);
+    let all_time_pv_power_peak_date_available = latest
+        .map(|d| d.available.all_time_pv_power_peak_date)
+        .unwrap_or(false);
 
     let all_time_pv_yield_peak = latest.map(|d| d.all_time_pv_yield_peak).unwrap_or(0.0);
-    let all_time_pv_yield_peak_available = latest.map(|d| d.available.all_time_pv_yield_peak).unwrap_or(false);
-    let all_time_pv_yield_peak_date = latest
-        .map(|d| d.all_time_pv_yield_peak_date.as_str())
-        .unwrap_or("N/A");
-    let all_time_pv_yield_peak_date_available = latest.map(|d| d.available.all_time_pv_yield_peak_date).unwrap_or(false);
+    let all_time_pv_yield_peak_available = latest
+        .map(|d| d.available.all_time_pv_yield_peak)
+        .unwrap_or(false);
+    let all_time_pv_yield_peak_date_available = latest
+        .map(|d| d.available.all_time_pv_yield_peak_date)
+        .unwrap_or(false);
 
     let daily_pv_power_peak = latest.map(|d| d.daily_pv_power_peak).unwrap_or(0.0);
-    let daily_pv_power_peak_available = latest.map(|d| d.available.daily_pv_power_peak).unwrap_or(false);
-    let daily_pv_power_peak_date = latest
-        .map(|d| d.daily_pv_power_peak_date.as_str())
-        .unwrap_or("N/A");
-    let daily_pv_power_peak_date_available = latest.map(|d| d.available.daily_pv_power_peak_date).unwrap_or(false);
+    let daily_pv_power_peak_available = latest
+        .map(|d| d.available.daily_pv_power_peak)
+        .unwrap_or(false);
+    let daily_pv_power_peak_date_available = latest
+        .map(|d| d.available.daily_pv_power_peak_date)
+        .unwrap_or(false);
 
     let load_ratio = latest.map(|d| d.load_ratio).unwrap_or(0.0);
     let night_consume = latest.map(|d| d.night_consume).unwrap_or(0.0);
     let night_consume_available = latest.map(|d| d.available.night_consume).unwrap_or(false);
 
     let pv_forecast_remain = latest.map(|d| d.pv_forecast_remain).unwrap_or(0.0);
-    let pv_forecast_remain_available = latest.map(|d| d.available.pv_forecast_remain).unwrap_or(false);
+    let pv_forecast_remain_available = latest
+        .map(|d| d.available.pv_forecast_remain)
+        .unwrap_or(false);
     let pv_forecast_today = latest.map(|d| d.pv_forecast_today).unwrap_or(0.0);
-    let pv_forecast_today_available = latest.map(|d| d.available.pv_forecast_today).unwrap_or(false);
+    let pv_forecast_today_available = latest
+        .map(|d| d.available.pv_forecast_today)
+        .unwrap_or(false);
 
     let load_energy_yesterday = latest.map(|d| d.load_energy_yesterday).unwrap_or(0.0);
-    let load_energy_yesterday_available = latest.map(|d| d.available.load_energy_yesterday).unwrap_or(false);
+    let load_energy_yesterday_available = latest
+        .map(|d| d.available.load_energy_yesterday)
+        .unwrap_or(false);
     let load_energy_total = latest.map(|d| d.load_energy_total).unwrap_or(0.0);
-    let load_energy_total_available = latest.map(|d| d.available.load_energy_total).unwrap_or(false);
+    let load_energy_total_available = latest
+        .map(|d| d.available.load_energy_total)
+        .unwrap_or(false);
 
     let day_consume = latest.map(|d| d.day_consume).unwrap_or(0.0);
     let day_consume_available = latest.map(|d| d.available.day_consume).unwrap_or(false);
 
-    // Format all strings beforehand to avoid lifetime issues
-    let total_pv_str = if total_pv_gen_available {
+    // Format all strings beforehand to avoid lifetime issues. Peak dates are
+    // shown only in their dedicated rows below, never appended to the value.
+    let total_pv_str = fmt_opt(total_pv_gen_available, || {
         format!("{:.2} kWh", total_pv_gen)
-    } else {
-        "******".to_string()
-    };
-
-    let energy_peak_str = if all_time_energy_peak_available {
-        let date_str = if all_time_energy_peak_date_available && !all_time_energy_peak_date.is_empty() {
-            format!(" ({})", all_time_energy_peak_date)
-        } else {
-            String::new()
-        };
-        format!("{:.2} kWh{}", all_time_energy_peak, date_str)
-    } else {
-        "******".to_string()
-    };
-
-    let load_peak_str = if all_time_load_peak_available {
+    });
+    let energy_peak_str = fmt_opt(all_time_energy_peak_available, || {
+        format!("{:.2} kWh", all_time_energy_peak)
+    });
+    let load_peak_str = fmt_opt(all_time_load_peak_available, || {
         format!("{:.2} kW", all_time_load_peak)
-    } else {
-        "******".to_string()
-    };
-
-    let pv_power_peak_str = if all_time_pv_power_peak_available {
-        let date_str = if all_time_pv_power_peak_date_available && !all_time_pv_power_peak_date.is_empty() {
-            format!(" ({})", all_time_pv_power_peak_date)
-        } else {
-            String::new()
-        };
-        format!("{:.2} kW{}", all_time_pv_power_peak, date_str)
-    } else {
-        "******".to_string()
-    };
-
-    let pv_yield_peak_str = if all_time_pv_yield_peak_available {
-        let date_str = if all_time_pv_yield_peak_date_available && !all_time_pv_yield_peak_date.is_empty() {
-            format!(" ({})", all_time_pv_yield_peak_date)
-        } else {
-            String::new()
-        };
-        format!("{:.2} kWh{}", all_time_pv_yield_peak, date_str)
-    } else {
-        "******".to_string()
-    };
-
-    let daily_pv_peak_str = if daily_pv_power_peak_available {
-        let date_str = if daily_pv_power_peak_date_available && !daily_pv_power_peak_date.is_empty() {
-            format!(" ({})", daily_pv_power_peak_date)
-        } else {
-            String::new()
-        };
-        format!("{:.2} kW{}", daily_pv_power_peak, date_str)
-    } else {
-        "******".to_string()
-    };
+    });
+    let pv_power_peak_str = fmt_opt(all_time_pv_power_peak_available, || {
+        format!("{:.2} kW", all_time_pv_power_peak)
+    });
+    let pv_yield_peak_str = fmt_opt(all_time_pv_yield_peak_available, || {
+        format!("{:.2} kWh", all_time_pv_yield_peak)
+    });
+    let daily_pv_peak_str = fmt_opt(daily_pv_power_peak_available, || {
+        format!("{:.2} kW", daily_pv_power_peak)
+    });
 
     let load_ratio_str = format!("{:.1}%", load_ratio);
 
@@ -1208,188 +1306,107 @@ fn render_reserved_space(f: &mut Frame, app: &AppState, area: Rect) {
     } else {
         0.0
     };
-    let day_night_consume_str = if day_consume_available || night_consume_available {
+    let day_night_consume_str = fmt_opt(day_consume_available || night_consume_available, || {
         format!(
             "{:.2}/{:.2} kWh ({:.1}/{:.1}%)",
             day_consume, night_consume, day_ratio, night_ratio
         )
-    } else {
-        "******".to_string()
-    };
+    });
 
-    let pv_forecast_today_str = if pv_forecast_today_available {
+    let pv_forecast_today_str = fmt_opt(pv_forecast_today_available, || {
         format!("{:.2} kWh", pv_forecast_today)
-    } else {
-        "******".to_string()
-    };
-
-    let pv_forecast_remain_str = if pv_forecast_remain_available {
+    });
+    let pv_forecast_remain_str = fmt_opt(pv_forecast_remain_available, || {
         format!("{:.2} kWh", pv_forecast_remain)
-    } else {
-        "******".to_string()
-    };
-
-    let load_energy_yesterday_str = if load_energy_yesterday_available {
+    });
+    let load_energy_yesterday_str = fmt_opt(load_energy_yesterday_available, || {
         format!("{:.2} kWh", load_energy_yesterday)
-    } else {
-        "******".to_string()
-    };
-
-    let load_energy_total_str = if load_energy_total_available {
+    });
+    let load_energy_total_str = fmt_opt(load_energy_total_available, || {
         format!("{:.2} kWh", load_energy_total)
-    } else {
-        "******".to_string()
-    };
+    });
 
-    // Extract dates from history (before creating table to avoid borrowing issues)
-    let pv_power_peak_date = if all_time_pv_power_peak_date_available {
-        app.history.last().map(|d| d.all_time_pv_power_peak_date.clone()).unwrap_or_else(|| String::from("-"))
-    } else {
-        "******".to_string()
-    };
-    let pv_yield_peak_date = if all_time_pv_yield_peak_date_available {
-        app.history.last().map(|d| d.all_time_pv_yield_peak_date.clone()).unwrap_or_else(|| String::from("-"))
-    } else {
-        "******".to_string()
-    };
-    let daily_pv_power_peak_date = if daily_pv_power_peak_date_available {
-        app.history.last().map(|d| d.daily_pv_power_peak_date.clone()).unwrap_or_else(|| String::from("-"))
-    } else {
-        "******".to_string()
-    };
-    let energy_peak_date = if all_time_energy_peak_date_available {
-        app.history.last().map(|d| d.all_time_energy_usage_peak_date.clone()).unwrap_or_else(|| String::from("-"))
-    } else {
-        "******".to_string()
-    };
+    // Peak dates for the dedicated date rows.
+    let pv_power_peak_date_str = fmt_opt(all_time_pv_power_peak_date_available, || {
+        latest
+            .map(|d| d.all_time_pv_power_peak_date.clone())
+            .unwrap_or_else(|| String::from("-"))
+    });
+    let pv_yield_peak_date_str = fmt_opt(all_time_pv_yield_peak_date_available, || {
+        latest
+            .map(|d| d.all_time_pv_yield_peak_date.clone())
+            .unwrap_or_else(|| String::from("-"))
+    });
+    let daily_pv_power_peak_date_str = fmt_opt(daily_pv_power_peak_date_available, || {
+        latest
+            .map(|d| d.daily_pv_power_peak_date.clone())
+            .unwrap_or_else(|| String::from("-"))
+    });
+    let energy_peak_date_str = fmt_opt(all_time_energy_peak_date_available, || {
+        latest
+            .map(|d| d.all_time_energy_usage_peak_date.clone())
+            .unwrap_or_else(|| String::from("-"))
+    });
+
+    let date_style = Style::default().fg(theme::TEXT);
 
     let table = Table::new(
         vec![
             // Category 1: PV / Solar Production
-            Row::new(vec![
-                "─────────────────────────────────────────".to_string(),
-                "─────────────────────────────────────────".to_string(),
-            ])
-            .style(Style::default().fg(Color::Rgb(80, 80, 80))),
-            Row::new(vec![
-                Span::styled("  Total PV Generated", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(total_pv_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  All-Time PV Power Peak", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(pv_power_peak_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  PV Power Peak Date", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(pv_power_peak_date.as_str(), Style::default().fg(Color::Rgb(200, 200, 200))),
-            ]),
-            Row::new(vec![
-                Span::styled("  All-Time PV Yield Peak", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(pv_yield_peak_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  PV Yield Peak Date", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(pv_yield_peak_date.as_str(), Style::default().fg(Color::Rgb(200, 200, 200))),
-            ]),
-            Row::new(vec![
-                Span::styled("  Today PV Power Peak", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(daily_pv_peak_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  Today PV Power Peak Date", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(daily_pv_power_peak_date.as_str(), Style::default().fg(Color::Rgb(200, 200, 200))),
-            ]),
+            divider_row(),
+            kv_row("  Total PV Generated", &total_pv_str),
+            kv_row("  All-Time PV Power Peak", &pv_power_peak_str),
+            kv_row_styled("  PV Power Peak Date", &pv_power_peak_date_str, date_style),
+            kv_row("  All-Time PV Yield Peak", &pv_yield_peak_str),
+            kv_row_styled("  PV Yield Peak Date", &pv_yield_peak_date_str, date_style),
+            kv_row("  Today PV Power Peak", &daily_pv_peak_str),
+            kv_row_styled(
+                "  Today PV Power Peak Date",
+                &daily_pv_power_peak_date_str,
+                date_style,
+            ),
             // Category 2: Load Consumption
-            Row::new(vec![
-                "─────────────────────────────────────────".to_string(),
-                "─────────────────────────────────────────".to_string(),
-            ])
-            .style(Style::default().fg(Color::Rgb(80, 80, 80))),
-            Row::new(vec![
-                Span::styled("  All-Time Load Peak", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(load_peak_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  Load Ratio", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(load_ratio_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  Yesterday Load", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(load_energy_yesterday_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  Total Load Consumed", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(load_energy_total_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
+            divider_row(),
+            kv_row("  All-Time Load Peak", &load_peak_str),
+            kv_row("  Load Ratio", &load_ratio_str),
+            kv_row("  Yesterday Load", &load_energy_yesterday_str),
+            kv_row("  Total Load Consumed", &load_energy_total_str),
             // Category 3: Energy Usage Peak
-            Row::new(vec![
-                "─────────────────────────────────────────".to_string(),
-                "─────────────────────────────────────────".to_string(),
-            ])
-            .style(Style::default().fg(Color::Rgb(80, 80, 80))),
-            Row::new(vec![
-                Span::styled("  All-Time Energy Peak", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(energy_peak_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  Energy Peak Date", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(energy_peak_date.as_str(), Style::default().fg(Color::Rgb(200, 200, 200))),
-            ]),
+            divider_row(),
+            kv_row("  All-Time Energy Peak", &energy_peak_str),
+            kv_row_styled("  Energy Peak Date", &energy_peak_date_str, date_style),
             // Category 4: Consumption Analysis
-            Row::new(vec![
-                "─────────────────────────────────────────".to_string(),
-                "─────────────────────────────────────────".to_string(),
-            ])
-            .style(Style::default().fg(Color::Rgb(80, 80, 80))),
-            Row::new(vec![
-                Span::styled("  Day/Night Consumption", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(day_night_consume_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
+            divider_row(),
+            kv_row("  Day/Night Consumption", &day_night_consume_str),
             // Category 5: PV Forecast
-            Row::new(vec![
-                "─────────────────────────────────────────".to_string(),
-                "─────────────────────────────────────────".to_string(),
-            ])
-            .style(Style::default().fg(Color::Rgb(80, 80, 80))),
-            Row::new(vec![
-                Span::styled("  PV Forecast Today", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(pv_forecast_today_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
-            Row::new(vec![
-                Span::styled("  PV Forecast Remain", Style::default().fg(Color::Rgb(180, 180, 180))),
-                Span::styled(pv_forecast_remain_str.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            ]),
+            divider_row(),
+            kv_row("  PV Forecast Today", &pv_forecast_today_str),
+            kv_row("  PV Forecast Remain", &pv_forecast_remain_str),
         ],
         &[Constraint::Percentage(50), Constraint::Percentage(50)],
     )
     .block(
-        Block::default()
-            .title("  SUMMARY & STATISTICS  ")
-            .title_style(
-                Style::default()
-                    .fg(Color::Rgb(180, 180, 255))
-                    .add_modifier(Modifier::BOLD),
-            )
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Rgb(120, 120, 200)))
-            .style(Style::default().bg(Color::Rgb(5, 5, 10)))
-            .padding(Padding::horizontal(1)),
+        card(
+            "  SUMMARY & STATISTICS  ",
+            Color::Rgb(180, 180, 255),
+            Color::Rgb(120, 120, 200),
+        )
+        .padding(Padding::horizontal(1)),
     )
     .column_spacing(2);
 
     f.render_widget(table, area);
 }
 
-fn solar_val(latest: Option<&crate::state::PowerData>) -> f64 {
+fn solar_val(latest: Option<&PowerData>) -> f64 {
     latest.map(|d| d.solar).unwrap_or(0.0)
 }
 
-fn load_val(latest: Option<&crate::state::PowerData>) -> f64 {
+fn load_val(latest: Option<&PowerData>) -> f64 {
     latest.map(|d| d.load).unwrap_or(0.0)
 }
 
-fn battery_soc(latest: Option<&crate::state::PowerData>) -> f64 {
+fn battery_soc(latest: Option<&PowerData>) -> f64 {
     latest.map(|d| d.battery_soc).unwrap_or(0.0)
 }
 
@@ -1406,9 +1423,9 @@ fn is_battery_floating(app: &AppState, battery_voltage: f64, battery_power: f64)
         && battery_power.abs() < 50.0
 }
 
-fn get_power_trend<F>(history: &[crate::state::PowerData], get_value: F) -> &'static str
+fn get_power_trend<F>(history: &VecDeque<PowerData>, get_value: F) -> &'static str
 where
-    F: Fn(&crate::state::PowerData) -> f64,
+    F: Fn(&PowerData) -> f64,
 {
     if history.len() < 2 {
         return "—";
@@ -1438,12 +1455,8 @@ fn format_battery_power(power: f64, is_floating: bool) -> String {
     }
 }
 
-fn get_gradient_color(ratio: f64) -> Color {
-    // Rainbow gradient: Red -> Orange -> Yellow -> Green -> Cyan -> Light Blue (50 steps, no magenta)
-    get_rainbow_gradient(ratio)
-}
-
 fn get_rainbow_gradient(ratio: f64) -> Color {
+    // Rainbow gradient: Red -> Orange -> Yellow -> Green -> Cyan -> Light Blue (50 steps, no magenta)
     // Darker, saturated colors for better white text readability
     // All colors scaled to ~50% brightness
     let colors = [
@@ -1522,29 +1535,6 @@ fn get_rainbow_gradient(ratio: f64) -> Color {
     }
 }
 
-fn get_blue_gradient_color(ratio: f64) -> Color {
-    // Rainbow gradient for load gauge
-    get_rainbow_gradient(ratio)
-}
-
-fn get_soc_gradient_color(ratio: f64) -> Color {
-    get_rainbow_gradient(ratio)
-}
-fn get_solar_text_color(_ratio: f64) -> Color {
-    // Always use white text for solar gauge for better aesthetics
-    Color::Rgb(255, 255, 255)
-}
-
-fn get_load_text_color(_ratio: f64) -> Color {
-    // Always use white text for LOAD gauge for better visibility
-    Color::Rgb(255, 255, 255)
-}
-
-fn get_soc_text_color(_ratio: f64) -> Color {
-    // Always use white text for SOC gauge for better visibility
-    Color::Rgb(255, 255, 255)
-}
-
 fn apply_gradient(base_color: Color, position: f64) -> Color {
     // Apply gradient from darker (left) to brighter (right)
     // position ranges from 0.0 (darkest) to 1.0 (brightest)
@@ -1563,40 +1553,35 @@ fn apply_gradient(base_color: Color, position: f64) -> Color {
 
 fn render_error_popup(f: &mut Frame, app: &AppState, area: Rect) {
     if let Some(error) = &app.error {
-        // Calculate popup size (centered, 60% width, auto height)
+        // Calculate popup size (centered, 60% width, height sized to content)
         let popup_width = (area.width as f32 * 0.6).min(80.0) as u16;
-        let popup_height = 10;
 
-        let popup_x = (area.width.saturating_sub(popup_width)) / 2;
-        let popup_y = (area.height.saturating_sub(popup_height)) / 2;
-
-        let popup_area = Rect {
-            x: popup_x,
-            y: popup_y,
-            width: popup_width,
-            height: popup_height,
-        };
-
-        // Clear the area behind the popup
-        f.render_widget(Clear, popup_area);
-
-        // Error message - wrap text if too long
+        // Wrap the message first so the height can grow with it — a fixed
+        // height clips the dismiss hint when the message wraps to several
+        // lines at narrow widths.
         let error_msg = error.to_string();
         let max_line_width = (popup_width as usize).saturating_sub(6);
         let wrapped_lines = wrap_text(&error_msg, max_line_width);
 
+        // 4 heading lines + message + 2 trailer lines, plus 2 border rows.
+        let content_lines = wrapped_lines.len() as u16 + 6;
+        let popup_height = (content_lines + 2).max(10).min(area.height);
+
+        let popup_area = centered_rect(popup_width, popup_height, area);
+
+        // Clear the area behind the popup
+        f.render_widget(Clear, popup_area);
+
         let mut text_lines = vec![
             Line::from(Span::styled(
                 "⚠ CONNECTION ERROR",
-                Style::default()
-                    .fg(Color::Rgb(255, 100, 100))
-                    .add_modifier(Modifier::BOLD),
+                theme::bold(Color::Rgb(255, 100, 100)),
             )),
             Line::from(""),
             Line::from(Span::styled(
                 "Auto-reconnecting...",
                 Style::default()
-                    .fg(Color::Rgb(200, 200, 200))
+                    .fg(theme::TEXT)
                     .add_modifier(Modifier::ITALIC),
             )),
             Line::from(""),
@@ -1612,9 +1597,7 @@ fn render_error_popup(f: &mut Frame, app: &AppState, area: Rect) {
         text_lines.push(Line::from(""));
         text_lines.push(Line::from(Span::styled(
             "Press any key to dismiss or wait for reconnection",
-            Style::default()
-                .fg(Color::Rgb(150, 150, 150))
-                .add_modifier(Modifier::ITALIC),
+            theme::dim().add_modifier(Modifier::ITALIC),
         )));
 
         let popup = Paragraph::new(text_lines)
@@ -1669,15 +1652,11 @@ fn render_terminal_too_small(f: &mut Frame, area: Rect, min_width: u16, min_heig
         Line::from(resize_msg),
     ];
 
-    let text_height = lines.len() as u16 + 2;
-    let popup_width = 40.min(area.width);
-
-    let popup_area = Rect {
-        x: (area.width.saturating_sub(popup_width)) / 2,
-        y: area.height.saturating_sub(text_height) / 2,
-        width: popup_width,
-        height: text_height,
-    };
+    // Clamp both dimensions to the actual area: on a terminal shorter than
+    // the popup, an unclamped Rect would make `Clear` index out of bounds
+    // and panic on every frame — in the one code path meant to handle tiny
+    // terminals.
+    let popup_area = centered_rect(40, lines.len() as u16 + 2, area);
 
     let paragraph = Paragraph::new(lines).alignment(Alignment::Center).block(
         Block::default()
