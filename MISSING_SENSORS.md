@@ -116,7 +116,7 @@
 
 2. **Update `src/state.rs`**:
    - Add fields to `PowerData` struct
-   - Fetch sensors in `update()` method
+   - Add the entity to the wanted-entity list in `update()` — all states arrive in a single batched `GET /api/states` request via `get_all_states()`, so new sensors are looked up from the returned map rather than fetched individually
    - Parse values with `parse_entity_value()`
 
 3. **Update `src/ui.rs`**:
@@ -142,7 +142,7 @@
 
 ---
 
-## Current Supported Sensors: 62
+## Current Supported Sensors: 44
 
 As of now, the Rust codebase supports:
 - Core power: 4 (solar, grid import/export, load)
@@ -152,10 +152,10 @@ As of now, the Rust codebase supports:
 - Grid: 3 (voltage, ct power, power factor)
 - Daily energy: 6 (battery charge/discharge, grid import/export, load, pv)
 - Total energy: 2 (pv generation, remaining)
-- Statistics: 13 (peaks, consumption, forecast, load totals)
-- **Total: 62 sensors**
+- Statistics: 15 (peaks and peak dates, consumption, forecast, load totals)
+- **Total: 44 sensors**
 
-**With Missing Sensors Added: 96 sensors total**
+**With Missing Sensors Added: 78 sensors total**
 
 ---
 

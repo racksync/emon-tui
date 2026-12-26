@@ -1,0 +1,61 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+emon-tui is a Rust terminal UI application that displays real-time energy monitoring data from Home Assistant. It polls Home Assistant's REST API for sensor entity states (solar, battery, grid, load, inverter) and renders them as gauges, charts, and tables using ratatui.
+
+## Build & Development Commands
+
+```bash
+cargo build                # Debug build
+cargo build --release      # Release build (binary: target/release/emon)
+cargo run --release        # Build and run
+cargo test                 # Run all tests
+cargo test parse_entity_date   # Run tests matching a name substring
+cargo test state::tests        # Run one module's test suite
+cargo clippy --all-targets --all-features -- -D warnings  # Lint (CI enforced, zero warnings)
+cargo fmt --all -- --check # Format check
+cargo fmt                  # Auto-format
+```
+
+The binary name is `emon` (not `emon-tui`), configured in Cargo.toml `[[bin]]`. CLI args are parsed with clap: `-c`/`--config` for custom config path, `-h`/`--help`, `-v`/`--version` (clap's version string comes from `env!("CARGO_PKG_VERSION")`, so Cargo.toml is the single source of truth).
+
+Unit tests live in `#[cfg(test)]` modules in `src/state.rs` (value/date parsing, history pruning, backoff, clock-jump, availability classification) and `src/config.rs` (duration parsing, validation, config accessors). There are no integration tests and no HTTP mocking — testable logic is kept in pure free functions instead. The Makefile is a thin cargo wrapper (its `install` target installs `target/release/emon`).
+
+## Architecture
+
+Two concurrent halves connected by channels: a **UI loop** (main thread) that never awaits the network, and a **background fetch task** (`tokio::spawn`) that owns the HTTP client and does all polling.
+
+- **`main.rs`** — Startup: `config.validate()` fails to stderr before the terminal is touched; then a panic hook is installed that restores the terminal (raw mode off, leave alternate screen) before unwinding. Spawns `state::run_fetch_loop` with an `Arc<HomeAssistant>` and a `Config` clone. Two channels: an **unbounded** command channel (UI → task: `FetchCommand::Refresh` / `SetPaused`, so a keypress never blocks or drops) and a **bounded(8)** result channel (task → UI: `Result<FetchOutcome, String>`, drained non-blockingly with `try_recv` every frame). The UI loop redraws at 100ms and only ever touches `AppState` — quit latency stays under 100ms even while HA is unreachable mid-timeout. Each iteration runs the **sleep/wake guard**: it compares wall-clock vs monotonic elapsed and calls `app.handle_clock_jump()` on divergence (>5s) to drop stale history. Keybindings: `q`/`Esc`/`Ctrl+C` quit, `space`/`p` pause/resume (sends `SetPaused`), `r` force one immediate fetch even while paused (sends `Refresh`), `?` help overlay. The help overlay is modal — the next key press only closes it and is consumed. An unacknowledged error popup swallows the first non-quit key (sets `error_acknowledged`); quit keys still quit.
+- **`config.rs`** — Deserializes `~/.emon/config.toml` (TOML), creating a default on first run written atomically (temp file + rename) with mode 0600 in a 0700 dir; an existing world/group-readable config is tightened to 0600 on load. `Config::normalize()` trims `url`/`token`/`timezone`/`history_duration` so runtime uses exactly what `validate()` checked. `validate()` checks: http(s) `url`; non-empty `token` that isn't the template placeholder; `history_duration`/`history_seconds` parseable, non-zero, ≤ 48h; `fetch_interval_seconds` ≤ 24h; `max_solar_power` finite/positive/≤ 1MW; `max_daily_energy`/`battery_capacity_kwh`/`battery_float_voltage` finite/positive; valid IANA `timezone`. Accessors centralize defaults: `fetch_interval_ms()`, `timezone() -> Tz`, `max_solar_watts()`. Only 4 entities are required (`solar_production`, `grid_import`, `grid_export`, `load_consumption`); all others are `Option<String>`.
+- **`homeassistant.rs`** — Thin reqwest client, Bearer auth, 5s timeout, redirects disabled (`Policy::none()`, so a downgrade redirect can't leak the token), manual `Debug` impl redacting the token. Sole method `get_all_states(&self, wanted: &HashSet<String>)` calls `GET /api/states` once and returns a `HashMap<String, EntityState>` filtered to the configured ids. `EntityState` deserializes only `entity_id` + `state` (the multi-MB `attributes` tree is never parsed).
+- **`state.rs`** — `run_fetch_loop` is the async task: `tokio::select!` over the command channel and a backoff-scheduled sleep; first fetch is immediate, then every `fetch_interval_ms()`, backing off `min(interval * 2^failures, 30s)` on consecutive failures. Its network half `fetch_power_data(...) -> Result<FetchOutcome, String>` needs no `&mut AppState`; the apply half `AppState::apply(result)` pushes to history, prunes by wall-clock time, enforces `MAX_HISTORY_ENTRIES` (50k) cap, and updates `last_fetch`/`last_update`/`error`/`consecutive_failures`/`missing_entities`. `EntityAvailability::from_states` computes availability per fetch (configured AND present AND state not an invalid marker); `From<&Entities>` is only the optimistic pre-first-fetch value. `PowerData` is the per-fetch snapshot (carries a `timestamp: Instant`).
+- **`ui.rs`** — Pure `render(frame, &AppState)`. Layout: header, 3 gauges (solar/load/SOC), combined table grid, downsampled power history chart, footer; minimum 60x25 terminal (smaller renders a clamped notice). Shared helpers: `mod theme` (palette consts + style fns), `fmt_opt`/`REDACTED` (the `"******"` redaction), `kv_row`/`card`/`gauge` factories. The header shows a staleness indicator from `last_update` (LIVE ≤ 1.5× interval, SYNC ≤ 3×, STALE otherwise), a PAUSED marker, and a `⚠ N sensor(s) unavailable` warning driven by `missing_entities`.
+
+## Key Design Decisions
+
+- The UI loop never blocks on I/O; all fetching is in the background task, so input and redraw stay responsive during outages. Error contract: a transport/auth/parse failure sends `Err(String)` → `app.error` → popup (dismissable via `error_acknowledged`, which hides the popup but keeps the header error state until a fetch succeeds).
+- **Missing/invalid entities are honest**: a configured id absent from the response, or reporting `unknown`/`unavailable`/etc., is not available → renders `"******"` (optional sensors) or holds the previous value (the 4 required sensors), never a fake live `0.0`. `missing_entities` (computed by `unavailable_entities`: configured ids that are absent OR present-but-invalid, covering required and optional alike) surfaces the count in the header, so a required sensor silently held at last-known-good is not masked by a LIVE badge.
+- History is a `VecDeque<PowerData>` pruned by elapsed wall-clock time against `history_duration` (`prune_expired`), then hard-capped at 50k entries. The chart downsamples by iterating history directly (no per-frame `Vec` clones) to ~2× the chart width.
+- The UI is fully stateless — `render()` takes an immutable reference to `AppState` and builds the entire frame each tick.
+- Date fields from HA are parsed through multiple format attempts (RFC 3339 including "Z", offset-bearing, naive, date-only). Offset-bearing timestamps convert to the configured timezone; naive timestamps are wall-clock and never shifted. Invalid HA states are filtered to empty strings; non-finite numeric states ("NaN", "inf") parse to 0.0. Gauge ratios are clamped `0.0..=1.0` (ratatui asserts this).
+- Pure logic lives in free functions with unit tests (`parse_entity_value`, `parse_entity_date`, `prune_expired`, `clock_jump_detected`, `backoff_delay` in `state.rs`; `parse_duration` + validation in `config.rs`). Keep new parsing/decision logic in this style so it is testable without HTTP or a terminal.
+- macOS-only build targets (x86_64-apple-darwin, aarch64-apple-darwin) in CI.
+
+## Adding a New Sensor Entity
+
+1. **`config.rs`** — Add `Option<String>` field to `Entities`
+2. **`state.rs`** — Add the field to `EntityAvailability` (both `From<&Entities>` and `from_states`) and to `PowerData`; in `fetch_power_data` resolve it via the `num`/`date`/`required` helper over the fetched state map. `configured_entity_ids` picks it up automatically for the fetch filter.
+3. **`ui.rs`** — Add display in the appropriate section, gating visibility on `available.X` (use `fmt_opt` for redaction).
+
+## CI & Releases
+
+`rust.yml` runs on push/PR to main: test, clippy (warnings = errors), format check, cross-compile builds for both macOS architectures, and a `cargo audit` job; all cargo invocations use `--locked`, third-party actions are pinned to commit SHAs, and top-level permissions are read-only.
+
+Pushing a `v*.*.*` tag triggers `release.yml`: a `check` job (tests + clippy + a tag-vs-`Cargo.toml` version-consistency assertion) gates the build, which strips both macOS binaries and uploads tarballs plus `checksums.txt` and creates a GitHub release. Prerelease is detected by regex `(alpha|beta|rc|b[0-9])` against the tag. Shell steps route `github.ref_name`/matrix values through `env:` (no direct interpolation).
+
+The version string lives only in `Cargo.toml` (clap reads `CARGO_PKG_VERSION`); the release workflow asserts the pushed tag matches it.
+
+The Homebrew tap is the `homebrew-emon-tui` git submodule (github.com/racksync/homebrew-emon-tui) containing the Formula; the README homebrew badge reads `emon-tui.json` from the tap repo's main branch, so the tap must be updated when releasing.
