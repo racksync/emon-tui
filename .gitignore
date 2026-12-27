@@ -43,3 +43,6 @@ debug/
 .coverage
 *.profraw
 *.profdata
+
+# Agent conversation logs (never committed)
+agents/log/
