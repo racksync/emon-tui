@@ -133,6 +133,7 @@ async fn main() -> Result<()> {
         let wall_elapsed = now_wall.duration_since(prev_wall).map_err(|e| e.duration());
         if state::clock_jump_detected(monotonic_elapsed, wall_elapsed) {
             app.handle_clock_jump();
+            let _ = cmd_tx.send(FetchCommand::ClockJump);
         }
         prev_wall = now_wall;
         prev_mono = now_mono;

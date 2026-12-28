@@ -12,7 +12,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::state::{AppState, PowerData};
+use crate::state::{AppState, Hold, PowerData};
 
 /// Shared palette and text styles. Every repeated color literal in the UI
 /// lives here; one-off accents stay inline at their single use site.
@@ -480,15 +480,27 @@ fn render_main_gauges(f: &mut Frame, app: &AppState, area: Rect) {
         0.0
     };
 
-    let solar_label = if has_data {
-        format!("☀️ {:.1} kW", solar_val / 1000.0)
-    } else {
+    let solar_hold = latest.map(|d| d.holds.solar).unwrap_or(Hold::Expired);
+    let load_hold = latest.map(|d| d.holds.load).unwrap_or(Hold::Expired);
+    let held = |h: Hold| if h.is_live() { "" } else { " (held)" };
+    let solar_label = if !has_data {
         NO_DATA_LABEL.replace("{}", "☀️")
-    };
-    let load_label = if has_data {
-        format!("🏠 {:.1} kW ({:.1}%)", load_val / 1000.0, load_ratio_pct)
+    } else if solar_hold == Hold::Expired {
+        format!("☀️ {REDACTED}")
     } else {
+        format!("☀️ {:.1} kW{}", solar_val / 1000.0, held(solar_hold))
+    };
+    let load_label = if !has_data {
         NO_DATA_LABEL.replace("{}", "🏠")
+    } else if load_hold == Hold::Expired {
+        format!("🏠 {REDACTED}")
+    } else {
+        format!(
+            "🏠 {:.1} kW ({:.1}%){}",
+            load_val / 1000.0,
+            load_ratio_pct,
+            held(load_hold)
+        )
     };
 
     // SOC label with optional remaining capacity
@@ -582,8 +594,13 @@ fn render_charts(f: &mut Frame, app: &AppState, area: Rect) {
     let max_points = (chunks[0].width as usize).saturating_mul(2).max(2);
     let step = n.div_ceil(max_points).max(1);
 
-    let solar_data = sampled_kw(&app.history, step, |d| Some(d.solar));
-    let load_data = sampled_kw(&app.history, step, |d| Some(d.load));
+    // Only fresh readings are plotted; held/expired samples leave a gap.
+    let solar_data = sampled_kw(&app.history, step, |d| {
+        d.holds.solar.is_live().then_some(d.solar)
+    });
+    let load_data = sampled_kw(&app.history, step, |d| {
+        d.holds.load.is_live().then_some(d.load)
+    });
     let battery_data = sampled_kw(&app.history, step, chart_battery_w);
 
     // Min over the full (undecimated) battery series so a discharge spike
@@ -768,8 +785,6 @@ fn render_combined_tables(f: &mut Frame, app: &AppState, area: Rect) {
 fn render_realtime_power(f: &mut Frame, app: &AppState, area: Rect) {
     let latest = app.history.back();
 
-    let grid_import_val = latest.map(|d| d.grid_import).unwrap_or(0.0);
-    let grid_export_val = latest.map(|d| d.grid_export).unwrap_or(0.0);
     let battery_power = latest.map(|d| d.battery_power).unwrap_or(0.0);
     let battery_voltage = latest.map(|d| d.battery_voltage).unwrap_or(0.0);
 
@@ -781,18 +796,12 @@ fn render_realtime_power(f: &mut Frame, app: &AppState, area: Rect) {
     // Check if battery is floating
     let is_floating = is_battery_floating(app, battery_voltage, battery_power);
 
-    // Before the first snapshot there is nothing to show: "--", not 0 (Z2).
-    let kw = |w: f64| -> String {
-        if latest.is_some() {
-            format!("{:.2} kW", w / 1000.0)
-        } else {
-            "--".to_string()
-        }
-    };
-    let solar_val_str = kw(solar_val(latest));
-    let load_val_str = kw(load_val(latest));
-    let grid_import_str = kw(grid_import_val);
-    let grid_export_str = kw(grid_export_val);
+    // "--" before the first snapshot (Z2); "(held)"/"******" for a missing
+    // required sensor (Z6).
+    let solar_val_str = required_kw(latest, solar_of);
+    let load_val_str = required_kw(latest, load_of);
+    let grid_import_str = required_kw(latest, grid_import_of);
+    let grid_export_str = required_kw(latest, grid_export_of);
 
     let battery_power_available = latest.map(|d| d.available.battery_power).unwrap_or(false);
     let battery_power_str = fmt_opt(battery_power_available, || {
@@ -831,7 +840,6 @@ fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
     let battery_temp = latest.map(|d| d.battery_temp).unwrap_or(0.0);
     let battery_current = latest.map(|d| d.battery_current).unwrap_or(0.0);
     let load_current = latest.map(|d| d.load_current).unwrap_or(0.0);
-    let load_val = latest.map(|d| d.load).unwrap_or(0.0);
     let load_power_factor = latest.map(|d| d.load_power_factor).unwrap_or(0.0);
     let grid_power_factor = latest.map(|d| d.grid_power_factor).unwrap_or(0.0);
     let inverter_temp = latest.map(|d| d.inverter_temp).unwrap_or(0.0);
@@ -879,7 +887,7 @@ fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
     });
     let load_current_available = latest.map(|d| d.available.load_current).unwrap_or(false);
     let load_current_str = fmt_opt(load_current_available, || format!("{:.1} A", load_current));
-    let load_power_str = format!("{:.2} kW", load_val / 1000.0);
+    let load_power_str = required_kw(latest, load_of);
     let load_power_factor_available = latest
         .map(|d| d.available.load_power_factor)
         .unwrap_or(false);
@@ -1357,7 +1365,10 @@ fn render_reserved_space(f: &mut Frame, app: &AppState, area: Rect) {
         format!("{:.2} kW", daily_pv_power_peak / 1000.0)
     });
 
-    let load_ratio_str = format!("{:.1}%", load_ratio);
+    let load_ratio_str = match latest.map(|d| d.holds.load) {
+        None | Some(Hold::Expired) => REDACTED.to_string(),
+        Some(_) => format!("{:.1}%", load_ratio),
+    };
 
     // Calculate day/night consumption with ratios
     let total_day_night = day_consume + night_consume;
@@ -1464,12 +1475,29 @@ fn render_reserved_space(f: &mut Frame, app: &AppState, area: Rect) {
     f.render_widget(table, area);
 }
 
-fn solar_val(latest: Option<&PowerData>) -> f64 {
-    latest.map(|d| d.solar).unwrap_or(0.0)
+/// Display text for a required sensor's power: "--" before any data,
+/// "******" once expired, and a "(held)" marker while a last-good value is
+/// shown in place of a missing reading (Z6).
+fn required_kw(latest: Option<&PowerData>, get: fn(&PowerData) -> (f64, Hold)) -> String {
+    match latest.map(get) {
+        None => "--".to_string(),
+        Some((_, Hold::Expired)) => REDACTED.to_string(),
+        Some((w, Hold::Held { .. })) => format!("{:.2} kW (held)", w / 1000.0),
+        Some((w, Hold::Live)) => format!("{:.2} kW", w / 1000.0),
+    }
 }
 
-fn load_val(latest: Option<&PowerData>) -> f64 {
-    latest.map(|d| d.load).unwrap_or(0.0)
+fn solar_of(d: &PowerData) -> (f64, Hold) {
+    (d.solar, d.holds.solar)
+}
+fn load_of(d: &PowerData) -> (f64, Hold) {
+    (d.load, d.holds.load)
+}
+fn grid_import_of(d: &PowerData) -> (f64, Hold) {
+    (d.grid_import, d.holds.grid_import)
+}
+fn grid_export_of(d: &PowerData) -> (f64, Hold) {
+    (d.grid_export, d.holds.grid_export)
 }
 
 fn battery_soc(latest: Option<&PowerData>) -> f64 {
@@ -2050,6 +2078,38 @@ mod golden_tests {
         );
         let text = frame_text(&app, now, 160, 80);
         assert!(!text.contains("100.0/0.0%"), "{text}");
+    }
+
+    /// Live app whose solar sensor then goes missing for `gap` seconds.
+    fn solar_missing_for(gap: u64) -> (AppState, Instant) {
+        let base = Instant::now();
+        let (mut app, _) = app_with(base, 24, Duration::from_secs(5), &[], None);
+        let last = app.history.back().unwrap().clone();
+        let at = last.timestamp + Duration::from_secs(gap);
+        let map = states(&app.config, &["solar_production"]);
+        let out = snapshot_from_states(&map, &app.config, Some(&last), at);
+        app.missing_entities = out.missing;
+        app.history.push_back(out.data);
+        app.last_fetch = Some(at);
+        app.last_update = Some(at);
+        (app, at + Duration::from_millis(700))
+    }
+
+    // Z6: a missing required sensor is marked while held, then redacted.
+    #[test]
+    fn missing_required_sensor_is_marked_held_then_redacted() {
+        let (app, now) = solar_missing_for(10);
+        let text = frame_text(&app, now, 160, 60);
+        assert!(
+            text.contains("Solar Production           5.66 kW (held)"),
+            "{text}"
+        );
+        assert!(text.contains("kW (held)"));
+
+        let (app, now) = solar_missing_for(61);
+        let text = frame_text(&app, now, 160, 60);
+        assert!(text.contains("Solar Production           ******"), "{text}");
+        assert!(!text.contains("(held)"), "{text}");
     }
 
     #[test]

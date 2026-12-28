@@ -183,6 +183,62 @@ impl EntityAvailability {
     }
 }
 
+/// How one of the four required sensors got its value in a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hold {
+    /// Fresh reading from this fetch.
+    Live,
+    /// Missing or invalid now: the value is the last good reading, taken at
+    /// `since`, held for at most `hold_limit`.
+    Held { since: Instant },
+    /// Missing longer than the hold limit, or never seen: no value (Z6).
+    Expired,
+}
+
+impl Hold {
+    pub fn is_live(self) -> bool {
+        self == Hold::Live
+    }
+}
+
+/// Hold state of the four required sensors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RequiredHolds {
+    pub solar: Hold,
+    pub grid_import: Hold,
+    pub grid_export: Hold,
+    pub load: Hold,
+}
+
+/// How long a required sensor may show its last good value: three fetch
+/// intervals, but never less than a minute so a short blip does not blank it.
+pub(crate) fn hold_limit(interval: Duration) -> Duration {
+    (interval * 3).max(Duration::from_secs(60))
+}
+
+/// Resolve one required sensor. `live` is this fetch's reading (None when
+/// missing/invalid); `prev` is the previous snapshot's (value, hold, taken at).
+pub(crate) fn resolve_required(
+    live: Option<f64>,
+    prev: Option<(f64, Hold, Instant)>,
+    now: Instant,
+    limit: Duration,
+) -> (f64, Hold) {
+    let held = |value: f64, since: Instant| {
+        if now.saturating_duration_since(since) <= limit {
+            (value, Hold::Held { since })
+        } else {
+            (0.0, Hold::Expired)
+        }
+    };
+    match (live, prev) {
+        (Some(v), _) => (v, Hold::Live),
+        (None, Some((v, Hold::Live, taken))) => held(v, taken),
+        (None, Some((v, Hold::Held { since }, _))) => held(v, since),
+        (None, Some((_, Hold::Expired, _))) | (None, None) => (0.0, Hold::Expired),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PowerData {
     // Core power readings
@@ -256,6 +312,8 @@ pub struct PowerData {
     pub day_consume: f64,
 
     pub timestamp: Instant,
+    /// Whether each required sensor is live, held or expired.
+    pub holds: RequiredHolds,
 }
 
 /// Result of one successful fetch: the parsed snapshot plus which configured
@@ -273,6 +331,9 @@ pub enum FetchCommand {
     Refresh,
     /// Pause/resume the periodic fetch cadence.
     SetPaused(bool),
+    /// The machine slept or the clock jumped: forget held values and fetch
+    /// now, so nothing from before the jump is shown as current (R8).
+    ClockJump,
 }
 
 #[derive(Debug)]
@@ -399,6 +460,10 @@ pub async fn run_fetch_loop<S: StateSource>(
                 // Command channel closed: the main loop exited.
                 None => return,
                 Some(FetchCommand::Refresh) => true,
+                Some(FetchCommand::ClockJump) => {
+                    last_good = None;
+                    true
+                }
                 Some(FetchCommand::SetPaused(p)) => {
                     paused = p;
                     false
@@ -475,21 +540,34 @@ pub(crate) fn snapshot_from_states(
             .map(|s| parse_entity_date(s, tz))
             .unwrap_or_default()
     };
-    let required = |id: &str, prev_value: Option<f64>| -> f64 {
-        match states
+    let limit = hold_limit(Duration::from_millis(
+        config.home_assistant.fetch_interval_ms(),
+    ));
+    let required = |id: &str, prev: Option<(f64, Hold, Instant)>| -> (f64, Hold) {
+        let live = states
             .get(id)
             .map(|s| s.state.as_str())
             .filter(|s| !is_invalid_state(s))
-        {
-            Some(state) => parse_entity_value(state),
-            None => prev_value.unwrap_or(0.0),
-        }
+            .map(parse_entity_value);
+        resolve_required(live, prev, now, limit)
     };
 
-    let solar = required(&entities.solar_production, prev.map(|p| p.solar));
-    let grid_import = required(&entities.grid_import, prev.map(|p| p.grid_import));
-    let grid_export = required(&entities.grid_export, prev.map(|p| p.grid_export));
-    let load = required(&entities.load_consumption, prev.map(|p| p.load));
+    let (solar, solar_hold) = required(
+        &entities.solar_production,
+        prev.map(|p| (p.solar, p.holds.solar, p.timestamp)),
+    );
+    let (grid_import, grid_import_hold) = required(
+        &entities.grid_import,
+        prev.map(|p| (p.grid_import, p.holds.grid_import, p.timestamp)),
+    );
+    let (grid_export, grid_export_hold) = required(
+        &entities.grid_export,
+        prev.map(|p| (p.grid_export, p.holds.grid_export, p.timestamp)),
+    );
+    let (load, load_hold) = required(
+        &entities.load_consumption,
+        prev.map(|p| (p.load, p.holds.load, p.timestamp)),
+    );
 
     let max_solar_watts = config.home_assistant.max_solar_watts();
     let load_ratio = if max_solar_watts > 0.0 {
@@ -548,6 +626,12 @@ pub(crate) fn snapshot_from_states(
         load_energy_total: num(&entities.load_energy_total),
         day_consume: num(&entities.day_consume),
         timestamp: now,
+        holds: RequiredHolds {
+            solar: solar_hold,
+            grid_import: grid_import_hold,
+            grid_export: grid_export_hold,
+            load: load_hold,
+        },
     };
 
     FetchOutcome { data, missing }
@@ -812,6 +896,48 @@ pub(crate) mod test_fixtures {
 mod tests {
     use super::*;
 
+    #[test]
+    fn required_sensor_holds_then_expires() {
+        let t0 = Instant::now();
+        let limit = Duration::from_secs(60);
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        assert_eq!(
+            resolve_required(Some(5.0), None, s(0), limit),
+            (5.0, Hold::Live)
+        );
+        // Goes missing: hold the value, anchored at the last fresh reading.
+        let held = resolve_required(None, Some((5.0, Hold::Live, s(0))), s(5), limit);
+        assert_eq!(held, (5.0, Hold::Held { since: s(0) }));
+        let still = resolve_required(None, Some((5.0, held.1, s(5))), s(60), limit);
+        assert_eq!(still, (5.0, Hold::Held { since: s(0) }));
+        // Past the limit: no value instead of a stale one shown as current.
+        let gone = resolve_required(None, Some((5.0, still.1, s(60))), s(61), limit);
+        assert_eq!(gone, (0.0, Hold::Expired));
+        assert_eq!(
+            resolve_required(None, Some((0.0, Hold::Expired, s(61))), s(70), limit),
+            (0.0, Hold::Expired)
+        );
+        // Never seen: expired, not a fake live 0.
+        assert_eq!(
+            resolve_required(None, None, s(0), limit),
+            (0.0, Hold::Expired)
+        );
+        // Comes back.
+        assert_eq!(
+            resolve_required(Some(7.0), Some((0.0, Hold::Expired, s(70))), s(75), limit),
+            (7.0, Hold::Live)
+        );
+    }
+
+    #[test]
+    fn hold_limit_is_three_intervals_but_at_least_a_minute() {
+        assert_eq!(hold_limit(Duration::from_secs(5)), Duration::from_secs(60));
+        assert_eq!(
+            hold_limit(Duration::from_secs(60)),
+            Duration::from_secs(180)
+        );
+    }
+
     // M2: a sensor missing from configured_entity_ids is filtered out of
     // every response and never counted as missing. Every id configured in
     // the example (which lists every sensor) must be requested.
@@ -987,6 +1113,7 @@ mod tests {
         let gone = states(&config, &["solar_production", "battery_soc"]);
         let out = snapshot_from_states(&gone, &config, Some(&first), now);
         assert_eq!(out.data.solar, 5200.0, "required sensor holds last value");
+        assert_eq!(out.data.holds.solar, Hold::Held { since: now });
         assert!(!out.data.available.battery_soc, "optional sensor flagged");
         assert_eq!(out.missing.len(), 2);
     }
