@@ -69,6 +69,9 @@ mod theme {
 /// Standard redaction shown for unconfigured/unavailable sensors.
 const REDACTED: &str = "******";
 
+/// Gauge label before the first snapshot arrives (`{}` is the icon).
+const NO_DATA_LABEL: &str = "{} --";
+
 /// Format an optional sensor reading: runs `f` only when the entity is
 /// configured, otherwise yields the standard redaction string.
 fn fmt_opt(available: bool, f: impl FnOnce() -> String) -> String {
@@ -457,6 +460,10 @@ fn render_main_gauges(f: &mut Frame, app: &AppState, area: Rect) {
     let load_val = latest.map(|d| d.load).unwrap_or(0.0);
     let battery_soc = latest.map(|d| d.battery_soc).unwrap_or(0.0);
     let load_ratio_pct = latest.map(|d| d.load_ratio).unwrap_or(0.0);
+    // No snapshot yet: show "--", never a fake live 0 (Z2). SOC is optional:
+    // an unavailable sensor is redacted like everywhere else (Z1).
+    let has_data = latest.is_some();
+    let soc_available = latest.map(|d| d.available.battery_soc).unwrap_or(false);
 
     // Both gauges honor the configured scale so the bar fill agrees with the
     // percentage in the label and the chart Y-axis (previously a hardcoded
@@ -467,20 +474,40 @@ fn render_main_gauges(f: &mut Frame, app: &AppState, area: Rect) {
     // legitimately report small negative values (e.g. inverter standby draw).
     let solar_ratio = (solar_val / max_power).clamp(0.0, 1.0);
     let load_ratio = (load_val / max_power).clamp(0.0, 1.0);
-    let soc_ratio = (battery_soc / 100.0).clamp(0.0, 1.0);
+    let soc_ratio = if soc_available {
+        (battery_soc / 100.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
-    let solar_label = format!("☀️ {:.1} kW", solar_val / 1000.0);
-    let load_label = format!("🏠 {:.1} kW ({:.1}%)", load_val / 1000.0, load_ratio_pct);
+    let solar_label = if has_data {
+        format!("☀️ {:.1} kW", solar_val / 1000.0)
+    } else {
+        NO_DATA_LABEL.replace("{}", "☀️")
+    };
+    let load_label = if has_data {
+        format!("🏠 {:.1} kW ({:.1}%)", load_val / 1000.0, load_ratio_pct)
+    } else {
+        NO_DATA_LABEL.replace("{}", "🏠")
+    };
 
     // SOC label with optional remaining capacity
-    let soc_label = if let Some(capacity_kwh) = app.config.home_assistant.battery_capacity_kwh {
+    let soc_label = if !has_data {
+        NO_DATA_LABEL.replace("{}", "🔋")
+    } else if !soc_available {
+        format!("🔋 {REDACTED}")
+    } else if let Some(capacity_kwh) = app.config.home_assistant.battery_capacity_kwh {
         let remaining_kwh = (battery_soc / 100.0) * capacity_kwh;
         format!("🔋 {:.0}% ({:.2} kWh)", battery_soc, remaining_kwh)
     } else {
         format!("🔋 {:.0}%", battery_soc)
     };
 
-    let soc_color = get_rainbow_gradient(soc_ratio);
+    let soc_color = if soc_available {
+        get_rainbow_gradient(soc_ratio)
+    } else {
+        theme::DIM
+    };
 
     f.render_widget(
         gauge(
@@ -522,14 +549,20 @@ fn render_main_gauges(f: &mut Frame, app: &AppState, area: Rect) {
 /// x-axis bounds stay aligned.
 fn sampled_kw<F>(history: &VecDeque<PowerData>, step: usize, get: F) -> Vec<(f64, f64)>
 where
-    F: Fn(&PowerData) -> f64,
+    F: Fn(&PowerData) -> Option<f64>,
 {
     history
         .iter()
         .enumerate()
         .step_by(step)
-        .map(|(i, d)| (i as f64, get(d) / 1000.0))
+        .filter_map(|(i, d)| get(d).map(|w| (i as f64, w / 1000.0)))
         .collect()
+}
+
+/// Battery power for the chart, or `None` while the sensor is unavailable so
+/// the series has a gap instead of a fake line at 0 (Z3).
+fn chart_battery_w(d: &PowerData) -> Option<f64> {
+    d.available.battery_power.then_some(d.battery_power)
 }
 
 fn render_charts(f: &mut Frame, app: &AppState, area: Rect) {
@@ -549,16 +582,17 @@ fn render_charts(f: &mut Frame, app: &AppState, area: Rect) {
     let max_points = (chunks[0].width as usize).saturating_mul(2).max(2);
     let step = n.div_ceil(max_points).max(1);
 
-    let solar_data = sampled_kw(&app.history, step, |d| d.solar);
-    let load_data = sampled_kw(&app.history, step, |d| d.load);
-    let battery_data = sampled_kw(&app.history, step, |d| d.battery_power);
+    let solar_data = sampled_kw(&app.history, step, |d| Some(d.solar));
+    let load_data = sampled_kw(&app.history, step, |d| Some(d.load));
+    let battery_data = sampled_kw(&app.history, step, chart_battery_w);
 
     // Min over the full (undecimated) battery series so a discharge spike
     // between samples cannot fall below the axis.
     let min_value = app
         .history
         .iter()
-        .map(|d| d.battery_power / 1000.0)
+        .filter_map(chart_battery_w)
+        .map(|w| w / 1000.0)
         .fold(0.0_f64, f64::min);
 
     // Same configured scale as the gauges, in kW.
@@ -747,10 +781,18 @@ fn render_realtime_power(f: &mut Frame, app: &AppState, area: Rect) {
     // Check if battery is floating
     let is_floating = is_battery_floating(app, battery_voltage, battery_power);
 
-    let solar_val_str = format!("{:.2} kW", solar_val(latest) / 1000.0);
-    let load_val_str = format!("{:.2} kW", load_val(latest) / 1000.0);
-    let grid_import_str = format!("{:.2} kW", grid_import_val / 1000.0);
-    let grid_export_str = format!("{:.2} kW", grid_export_val / 1000.0);
+    // Before the first snapshot there is nothing to show: "--", not 0 (Z2).
+    let kw = |w: f64| -> String {
+        if latest.is_some() {
+            format!("{:.2} kW", w / 1000.0)
+        } else {
+            "--".to_string()
+        }
+    };
+    let solar_val_str = kw(solar_val(latest));
+    let load_val_str = kw(load_val(latest));
+    let grid_import_str = kw(grid_import_val);
+    let grid_export_str = kw(grid_export_val);
 
     let battery_power_available = latest.map(|d| d.available.battery_power).unwrap_or(false);
     let battery_power_str = fmt_opt(battery_power_available, || {
@@ -883,6 +925,16 @@ fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
         format!("{:.1} °C", radiator_temp)
     });
 
+    // Warning colors judge real readings only: a redacted "******" stays
+    // neutral instead of e.g. red for a fake 0 V (Z5).
+    let warn = |available: bool, color: Color| -> Color {
+        if available {
+            color
+        } else {
+            Color::White
+        }
+    };
+
     // Helper function to get temperature color (white for normal, only warn on high temps)
     let get_temp_color = |temp: f64| -> Color {
         if temp >= 35.0 {
@@ -939,7 +991,7 @@ fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
             kv_row_styled(
                 "  Temperature",
                 &battery_temp_str,
-                theme::bold(get_temp_color(battery_temp)),
+                theme::bold(warn(battery_temp_available, get_temp_color(battery_temp))),
             ),
         ],
         &[Constraint::Length(14), Constraint::Min(0)],
@@ -954,12 +1006,18 @@ fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
             kv_row_styled(
                 "  Voltage",
                 &inverter_voltage_str,
-                theme::bold(get_voltage_color(inverter_voltage)),
+                theme::bold(warn(
+                    inverter_voltage_available,
+                    get_voltage_color(inverter_voltage),
+                )),
             ),
             kv_row_styled(
                 "  Current",
                 &load_current_str,
-                theme::bold(get_current_color(load_current)),
+                theme::bold(warn(
+                    load_current_available,
+                    get_current_color(load_current),
+                )),
             ),
             kv_row("  Power Factor", &load_power_factor_str),
         ],
@@ -974,7 +1032,10 @@ fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
             kv_row_styled(
                 "  Voltage",
                 &grid_voltage_str,
-                theme::bold(get_voltage_color(grid_voltage)),
+                theme::bold(warn(
+                    grid_voltage_available,
+                    get_voltage_color(grid_voltage),
+                )),
             ),
             kv_row("  Frequency", &inverter_freq_str),
             kv_row("  Power Factor", &grid_power_factor_str),
@@ -995,17 +1056,17 @@ fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
             kv_row_styled(
                 "  Temperature",
                 &inverter_temp_str,
-                theme::bold(get_temp_color(inverter_temp)),
+                theme::bold(warn(inverter_temp_available, get_temp_color(inverter_temp))),
             ),
             kv_row_styled(
                 "  AC Temp",
                 &radiator_temp_str,
-                theme::bold(get_temp_color(radiator_temp)),
+                theme::bold(warn(radiator_temp_available, get_temp_color(radiator_temp))),
             ),
             kv_row_styled(
                 "  DC Combiner",
                 &dc_trans_temp_str,
-                theme::bold(get_temp_color(dc_trans_temp)),
+                theme::bold(warn(dc_trans_temp_available, get_temp_color(dc_trans_temp))),
             ),
         ],
         &[Constraint::Length(14), Constraint::Min(0)],
@@ -1310,7 +1371,8 @@ fn render_reserved_space(f: &mut Frame, app: &AppState, area: Rect) {
     } else {
         0.0
     };
-    let day_night_consume_str = fmt_opt(day_consume_available || night_consume_available, || {
+    // Both halves are needed; one alone would print a fake 0 and 100/0 (Z4).
+    let day_night_consume_str = fmt_opt(day_consume_available && night_consume_available, || {
         format!(
             "{:.2}/{:.2} kWh ({:.1}/{:.1}%)",
             day_consume, night_consume, day_ratio, night_ratio
@@ -1939,6 +2001,55 @@ mod golden_tests {
     fn golden_too_small() {
         let (app, now) = live();
         assert_golden("too_small_80x24", &frame_text(&app, now, 80, 24));
+    }
+
+    /// Foreground colors of every redacted value ("******") shown in a
+    /// system-status card at 160x60.
+    fn redacted_fgs(app: &AppState, now: Instant) -> Vec<ratatui::style::Color> {
+        let (w, h) = (160usize, 60usize);
+        let mut terminal = Terminal::new(TestBackend::new(w as u16, h as u16)).unwrap();
+        terminal.draw(|f| render_at(f, app, now, wall())).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = Vec::new();
+        for y in 0..h {
+            let row = &buf.content[y * w..(y + 1) * w];
+            let text: Vec<&str> = row.iter().map(|c| c.symbol()).collect();
+            for x in 0..w.saturating_sub(6) {
+                if text[x..x + 6].iter().all(|s| *s == "*") {
+                    out.push(row[x].fg);
+                }
+            }
+        }
+        out
+    }
+
+    // Z5: a redacted reading never gets a warning color from its fake 0.
+    #[test]
+    fn redacted_readings_are_not_warning_colored() {
+        let skip = ["grid_voltage", "inverter_voltage", "load_current"];
+        let (app, now) = app_with(Instant::now(), 3, Duration::from_secs(5), &skip, None);
+        let fgs = redacted_fgs(&app, now);
+        assert!(fgs.len() >= 3, "expected redacted cells, got {fgs:?}");
+        for fg in fgs {
+            assert!(
+                fg != ratatui::style::Color::Red && fg != ratatui::style::Color::Rgb(255, 165, 0),
+                "warning color {fg:?} on a redacted value"
+            );
+        }
+    }
+
+    // Z4: day/night split needs both halves.
+    #[test]
+    fn day_night_split_is_redacted_when_one_half_is_missing() {
+        let (app, now) = app_with(
+            Instant::now(),
+            3,
+            Duration::from_secs(5),
+            &["night_consume"],
+            None,
+        );
+        let text = frame_text(&app, now, 160, 80);
+        assert!(!text.contains("100.0/0.0%"), "{text}");
     }
 
     #[test]
