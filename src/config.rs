@@ -729,7 +729,7 @@ load_consumption = "sensor.load"
         for good in [
             "http://ha.local:8123",
             "https://ha.example.org/",
-            "http://10.0.0.2:8123/ha",
+            "http://ha.example.org:8123/ha",
         ] {
             let mut c = test_config("");
             c.home_assistant.url = good.to_string();
