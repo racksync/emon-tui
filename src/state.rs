@@ -446,24 +446,36 @@ async fn fetch_power_data(
     config: &Config,
     prev: Option<&PowerData>,
 ) -> Result<FetchOutcome, String> {
-    let entities = &config.home_assistant.entities;
-    let wanted = configured_entity_ids(entities);
+    let wanted = configured_entity_ids(&config.home_assistant.entities);
     let states = ha
         .get_all_states(&wanted)
         .await
         .context("Failed to fetch Home Assistant states")
         .map_err(|e| format!("{:#}", e))?;
 
-    let missing = unavailable_entities(&states, &wanted);
+    Ok(snapshot_from_states(&states, config, prev, Instant::now()))
+}
+
+/// Pure half of a fetch: map one `/api/states` response onto a `PowerData`
+/// snapshot taken at `now`. No I/O and no clock reads, so it is testable.
+pub(crate) fn snapshot_from_states(
+    states: &HashMap<String, EntityState>,
+    config: &Config,
+    prev: Option<&PowerData>,
+    now: Instant,
+) -> FetchOutcome {
+    let entities = &config.home_assistant.entities;
+    let wanted = configured_entity_ids(entities);
+    let missing = unavailable_entities(states, &wanted);
 
     let tz = config.home_assistant.timezone();
     let num = |id: &Option<String>| -> f64 {
-        live_state(&states, id)
+        live_state(states, id)
             .map(parse_entity_value)
             .unwrap_or(0.0)
     };
     let date = |id: &Option<String>| -> String {
-        live_state(&states, id)
+        live_state(states, id)
             .map(|s| parse_entity_date(s, tz))
             .unwrap_or_default()
     };
@@ -496,7 +508,7 @@ async fn fetch_power_data(
         grid_export,
         load,
         load_current: num(&entities.load_current),
-        available: EntityAvailability::from_states(&states, entities),
+        available: EntityAvailability::from_states(states, entities),
         battery_power: num(&entities.battery_power),
         battery_voltage: num(&entities.battery_voltage),
         battery_soc: num(&entities.battery_soc),
@@ -505,7 +517,7 @@ async fn fetch_power_data(
         inverter_temp: num(&entities.inverter_temp),
         inverter_voltage: num(&entities.inverter_voltage),
         inverter_frequency: num(&entities.inverter_frequency),
-        inverter_status: live_state(&states, &entities.inverter_status)
+        inverter_status: live_state(states, &entities.inverter_status)
             .map(str::to_string)
             .unwrap_or_else(|| "Unknown".to_string()),
         grid_voltage: num(&entities.grid_voltage),
@@ -539,10 +551,10 @@ async fn fetch_power_data(
         load_energy_yesterday: num(&entities.load_energy_yesterday),
         load_energy_total: num(&entities.load_energy_total),
         day_consume: num(&entities.day_consume),
-        timestamp: Instant::now(),
+        timestamp: now,
     };
 
-    Ok(FetchOutcome { data, missing })
+    FetchOutcome { data, missing }
 }
 
 /// Configured entity ids not delivering a usable reading in a fetch: either

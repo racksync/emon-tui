@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -131,6 +132,18 @@ fn divider_row<'a>() -> Row<'a> {
 }
 
 pub fn render(f: &mut Frame, app: &AppState) {
+    render_at(f, app, Instant::now(), chrono::Utc::now());
+}
+
+/// Render with an injected clock: `now_mono` drives every age/staleness
+/// computation and `now_wall` the header clock and spinner, so a frame is a
+/// pure function of `(app, now_mono, now_wall)` and can be golden-tested.
+pub fn render_at(
+    f: &mut Frame,
+    app: &AppState,
+    now_mono: Instant,
+    now_wall: chrono::DateTime<chrono::Utc>,
+) {
     let size = f.area();
 
     // Minimum terminal size check
@@ -154,7 +167,7 @@ pub fn render(f: &mut Frame, app: &AppState) {
         ])
         .split(size);
 
-    render_header(f, app, chunks[0]);
+    render_header(f, app, chunks[0], now_mono, now_wall);
     render_main_gauges(f, app, chunks[1]);
     render_combined_tables(f, app, chunks[2]); // New combined layout
     render_charts(f, app, chunks[3]);
@@ -232,15 +245,19 @@ fn render_help_overlay(f: &mut Frame, area: Rect) {
     f.render_widget(popup, popup_area);
 }
 
-fn render_header(f: &mut Frame, app: &AppState, area: Rect) {
-    use chrono::Utc;
-
+fn render_header(
+    f: &mut Frame,
+    app: &AppState,
+    area: Rect,
+    now_mono: Instant,
+    now_wall: chrono::DateTime<chrono::Utc>,
+) {
     // Age of the last fetch attempt; "--" until the first one completes so we
     // never show a bogus placeholder age while still connecting.
     let update_age_str = app
         .last_fetch
         .map(|t| {
-            let secs = t.elapsed().as_secs_f64();
+            let secs = now_mono.saturating_duration_since(t).as_secs_f64();
             if secs < 1.0 {
                 format!("Update: {:.1}s ago", secs)
             } else {
@@ -269,7 +286,7 @@ fn render_header(f: &mut Frame, app: &AppState, area: Rect) {
         match app.last_update {
             None => ("connecting...", Color::Gray),
             Some(t) => {
-                let age = t.elapsed().as_millis();
+                let age = now_mono.saturating_duration_since(t).as_millis();
                 if age <= stale_base_ms * 3 / 2 {
                     ("LIVE", Color::LightGreen)
                 } else if age <= stale_base_ms * 3 {
@@ -285,7 +302,7 @@ fn render_header(f: &mut Frame, app: &AppState, area: Rect) {
     let age_str = app
         .last_update
         .map(|t| {
-            let secs = t.elapsed().as_secs_f64();
+            let secs = now_mono.saturating_duration_since(t).as_secs_f64();
             if secs < 1.0 {
                 format!("{:.1}s ago", secs)
             } else {
@@ -295,13 +312,7 @@ fn render_header(f: &mut Frame, app: &AppState, area: Rect) {
         .unwrap_or_default();
 
     // Non-panicking: a clock before the epoch just freezes the spinner phase.
-    let spinner = match (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-        / 250)
-        % 4
-    {
+    let spinner = match (u128::try_from(now_wall.timestamp_millis()).unwrap_or(0) / 250) % 4 {
         0 => "◴",
         1 => "◷",
         2 => "◶",
@@ -310,7 +321,7 @@ fn render_header(f: &mut Frame, app: &AppState, area: Rect) {
 
     // Get current time in configured timezone with UTC offset format
     let tz = app.config.home_assistant.timezone();
-    let now_local = Utc::now().with_timezone(&tz);
+    let now_local = now_wall.with_timezone(&tz);
 
     // Format: 2026-01-22 17:30:45 ICT
     let time_str = now_local.format("%Y-%m-%d %H:%M:%S %Z").to_string();
