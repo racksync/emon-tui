@@ -278,7 +278,7 @@ fn render_header(
     let stale_base_ms = (interval_ms as u128).max(1000);
 
     let (status_text, status_color) = if app.error.is_some() {
-        if app.paused {
+        if app.paused || app.fetch_stopped {
             // Paused means no retry will happen — claiming RECONNECTING
             // would be a lie. The PAUSED marker is shown alongside.
             ("ERROR", Color::LightRed)

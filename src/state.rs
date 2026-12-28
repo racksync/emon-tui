@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{Config, Entities};
 use crate::homeassistant::{EntityState, StateSource};
@@ -362,6 +362,9 @@ pub struct AppState {
     /// When true, the centered keybinding help overlay is shown. Toggled by `?`
     /// and dismissed by any key press.
     pub show_help: bool,
+    /// True once the background fetch task has ended on its own (panic or
+    /// unexpected exit). No retry will happen after that.
+    pub fetch_stopped: bool,
 }
 
 impl AppState {
@@ -378,12 +381,21 @@ impl AppState {
             paused: false,
             last_update: None,
             show_help: false,
+            fetch_stopped: false,
         }
     }
 
     /// Apply one fetch result delivered by the background task: push history,
     /// prune the time window, enforce the entry cap, and update the
     /// error/staleness bookkeeping. Never blocks and never touches the network.
+    /// The fetch task is gone (R3, R4): say so instead of silently going
+    /// STALE. Data stays on screen but nothing will update it any more.
+    pub fn fetch_task_stopped(&mut self, message: String) {
+        self.fetch_stopped = true;
+        self.error = Some(format!("{message}. Restart emon to reconnect."));
+        self.error_acknowledged = false;
+    }
+
     pub fn apply(&mut self, result: Result<FetchOutcome, String>) {
         match result {
             Ok(outcome) => {
@@ -491,6 +503,36 @@ pub async fn run_fetch_loop<S: StateSource>(
 
         next_delay = backoff_delay(interval, consecutive_failures);
     }
+}
+
+/// Spawn `run_fetch_loop` plus a watcher. The receiver yields a message if
+/// the loop ever ends while the UI is still running: a panic (with its
+/// message) or an unexpected return. Nothing is dropped silently (R3, R4).
+pub fn spawn_fetch_loop<S: StateSource>(
+    source: Arc<S>,
+    config: Config,
+    commands: mpsc::UnboundedReceiver<FetchCommand>,
+    results: mpsc::Sender<Result<FetchOutcome, String>>,
+) -> oneshot::Receiver<String> {
+    let inner = tokio::spawn(run_fetch_loop(source, config, commands, results));
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let message = match inner.await {
+            Ok(()) => "Background fetch stopped".to_string(),
+            Err(e) if e.is_panic() => {
+                let payload = e.into_panic();
+                let detail = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                format!("Background fetch crashed: {detail}")
+            }
+            Err(e) => format!("Background fetch stopped: {e}"),
+        };
+        let _ = tx.send(message);
+    });
+    rx
 }
 
 /// Network + parse half of a fetch: one `GET /api/states` request resolved
@@ -1003,6 +1045,32 @@ mod tests {
         task.await.unwrap();
         let calls = source.calls.lock().unwrap();
         calls.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect()
+    }
+
+    struct PanickingSource;
+
+    impl StateSource for PanickingSource {
+        async fn get_all_states(
+            &self,
+            _wanted: &HashSet<String>,
+        ) -> anyhow::Result<HashMap<String, EntityState>> {
+            panic!("boom in source")
+        }
+    }
+
+    #[tokio::test]
+    async fn dead_fetch_task_is_reported_to_the_ui() {
+        let config = crate::config::example_config();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (res_tx, _res_rx) = mpsc::channel(8);
+        let stopped = spawn_fetch_loop(Arc::new(PanickingSource), config.clone(), cmd_rx, res_tx);
+        let message = stopped.await.expect("watcher reports the dead task");
+        assert!(message.contains("boom in source"), "{message}");
+
+        let mut app = AppState::new(config, None);
+        app.fetch_task_stopped(message);
+        assert!(app.fetch_stopped);
+        assert!(app.error.as_deref().unwrap().contains("Restart emon"));
     }
 
     #[tokio::test(start_paused = true)]

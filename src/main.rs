@@ -15,6 +15,7 @@ use crossterm::{
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
@@ -50,6 +51,46 @@ struct Args {
     version: (),
 }
 
+/// Raw mode + alternate screen for as long as it lives. Dropping it restores
+/// the terminal on every exit path: normal quit, an `?` error, or a signal
+/// (R1). Panics on the UI thread are covered by the panic hook.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode()?;
+        // From here on, Drop undoes whatever succeeded.
+        let guard = TerminalGuard;
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+    }
+}
+
+/// Set `flag` when SIGTERM, SIGHUP or SIGINT arrives, so the UI loop exits
+/// through its normal path and the terminal is restored (R2).
+fn watch_signals(flag: Arc<AtomicBool>) -> Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+            _ = int.recv() => {}
+        }
+        flag.store(true, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -68,17 +109,23 @@ async fn main() -> Result<()> {
 
     // Install a panic hook (before entering raw mode) that restores the terminal
     // if a panic occurs anywhere, then delegates to the previous hook.
+    // Only a panic on the UI (main) thread tears the screen down. A panic in
+    // a background task must not leave the UI drawing over a restored
+    // terminal (R4): it is reported in the UI through spawn_fetch_loop.
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
-        original_hook(panic_info);
+        if std::thread::current().name() == Some("main") {
+            let _ = disable_raw_mode();
+            let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+            original_hook(panic_info);
+        }
     }));
 
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
+    let quit_signal = Arc::new(AtomicBool::new(false));
+    watch_signals(quit_signal.clone())?;
+
+    let _terminal_guard = TerminalGuard::enter()?;
+    let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
     let task_config = config.clone();
@@ -93,26 +140,16 @@ async fn main() -> Result<()> {
     // at the configured interval, backing off exponentially on failures.
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (result_tx, mut result_rx) = mpsc::channel(8);
-    if args.demo {
+    let mut fetch_stopped = if args.demo {
         let source = Arc::new(demo::DemoSource::new(task_config.clone()));
-        tokio::spawn(state::run_fetch_loop(
-            source,
-            task_config,
-            cmd_rx,
-            result_tx,
-        ));
+        state::spawn_fetch_loop(source, task_config, cmd_rx, result_tx)
     } else {
         let source = Arc::new(homeassistant::HomeAssistant::new(
             task_config.home_assistant.url.clone(),
             task_config.home_assistant.token.clone(),
         ));
-        tokio::spawn(state::run_fetch_loop(
-            source,
-            task_config,
-            cmd_rx,
-            result_tx,
-        ));
-    }
+        state::spawn_fetch_loop(source, task_config, cmd_rx, result_tx)
+    };
 
     // UI refresh rate for counter updates (100ms for smooth counting).
     let ui_refresh_rate = Duration::from_millis(100);
@@ -142,6 +179,14 @@ async fn main() -> Result<()> {
         // never blocks; an empty (or closed) channel just means nothing new.
         while let Ok(result) = result_rx.try_recv() {
             app.apply(result);
+        }
+        if !app.fetch_stopped {
+            if let Ok(message) = fetch_stopped.try_recv() {
+                app.fetch_task_stopped(message);
+            }
+        }
+        if quit_signal.load(Ordering::SeqCst) {
+            break;
         }
 
         terminal.draw(|f| ui::render(f, &app))?;
@@ -208,9 +253,6 @@ async fn main() -> Result<()> {
     // return aborts any request still in flight.
     drop(cmd_tx);
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-
+    // _terminal_guard restores the terminal when it drops here.
     Ok(())
 }
