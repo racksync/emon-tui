@@ -11,14 +11,14 @@
  ╭  SUMMARY & STATISTICS  ─────────────────────────────────╮╭ BATTERY ───────────────────╮╭ LOAD ─────────────────────╮
  │ ───────────────────────────  ────────────────────────── ││  SOC            ******     ││  Power           1.80 kW  │
  │   Total PV Generated         1234.50 kWh                ││  Voltage        ******     ││  Voltage         230.5 V  │
- │   All-Time PV Power Peak     17600.00 kW                ││  Current        ******     ││  Current         7.5 A    │
+ │   All-Time PV Power Peak     17.60 kW                   ││  Current        ******     ││  Current         7.5 A    │
  │   PV Power Peak Date         2026-04-02 12:10           ││  Temperature    ******     ││  Power Factor    0.93     │
  │   All-Time PV Yield Peak     72.50 kWh                  ││                            ││                           │
  │   PV Yield Peak Date         2026-04-02                 │╰────────────────────────────╯╰───────────────────────────╯
- │   Today PV Power Peak        13200.00 kW                │╭ GRID ──────────────────────╮╭ INVERTER ─────────────────╮
+ │   Today PV Power Peak        13.20 kW                   │╭ GRID ──────────────────────╮╭ INVERTER ─────────────────╮
  │   Today PV Power Peak Date   2026-01-14 11:05           ││  Voltage         229.5 V   ││  Status         Normal    │
  │ ───────────────────────────  ────────────────────────── ││  Frequency       50.0 Hz   ││  Temperature    38.5 °C   │
- │   All-Time Load Peak         9800.00 kW                 ││  Power Factor    0.98      ││  AC Temp        36.5 °C   │
+ │   All-Time Load Peak         9.80 kW                    ││  Power Factor    0.98      ││  AC Temp        36.5 °C   │
  │   Load Ratio                 10.0%                      ││                            ││  DC Combiner    33.5 °C   │
  ╰─────────────────────────────────────────────────────────╯╰────────────────────────────╯╰───────────────────────────╯
  ╭ POWER HISTORY (120s) ──────────────────────────────────────────────────────────────────────────────────────────────╮

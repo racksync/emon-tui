@@ -1291,16 +1291,16 @@ fn render_reserved_space(f: &mut Frame, app: &AppState, area: Rect) {
         format!("{:.2} kWh", all_time_energy_peak)
     });
     let load_peak_str = fmt_opt(all_time_load_peak_available, || {
-        format!("{:.2} kW", all_time_load_peak)
+        format!("{:.2} kW", all_time_load_peak / 1000.0)
     });
     let pv_power_peak_str = fmt_opt(all_time_pv_power_peak_available, || {
-        format!("{:.2} kW", all_time_pv_power_peak)
+        format!("{:.2} kW", all_time_pv_power_peak / 1000.0)
     });
     let pv_yield_peak_str = fmt_opt(all_time_pv_yield_peak_available, || {
         format!("{:.2} kWh", all_time_pv_yield_peak)
     });
     let daily_pv_peak_str = fmt_opt(daily_pv_power_peak_available, || {
-        format!("{:.2} kW", daily_pv_power_peak)
+        format!("{:.2} kW", daily_pv_power_peak / 1000.0)
     });
 
     let load_ratio_str = format!("{:.1}%", load_ratio);
