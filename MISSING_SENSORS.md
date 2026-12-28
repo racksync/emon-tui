@@ -112,11 +112,11 @@
 
 1. **Update `src/config.rs`**:
    - Add fields to `Entities` struct
-   - Update default config template
+   - Add the key to `config.toml.example`, which is also the default config written on first run
 
 2. **Update `src/state.rs`**:
    - Add fields to `PowerData` struct
-   - Add the entity to the wanted-entity list in `update()` — all states arrive in a single batched `GET /api/states` request via `get_all_states()`, so new sensors are looked up from the returned map rather than fetched individually
+   - Add the entity to `configured_entity_ids()` — all states arrive in a single batched `GET /api/states` request, and only ids in that list are kept from the response (a test checks the list against `config.toml.example`)
    - Parse values with `parse_entity_value()`
 
 3. **Update `src/ui.rs`**:

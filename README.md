@@ -114,6 +114,9 @@ emon -v
 # Custom config
 emon -c /path/to/config.toml
 
+# Try the UI with synthetic data (no Home Assistant, config or token needed)
+emon --demo
+
 # Help
 emon -h
 ```
@@ -127,6 +130,13 @@ emon -h
 | `r` | Manual refresh (works while paused) |
 | `?` | Toggle help overlay |
 | Any key | Dismiss error popup |
+
+**Terminal size:** emon refuses to draw below 60×25 (so a default 80×24 terminal is too small). For a usable view use at least 120×40; 160×60 shows every card. On shorter terminals the lower rows of the Summary & Statistics card are cut off.
+
+**Status indicators:**
+- `(held)` next to a solar, load or grid value: that required sensor is missing right now and its last good reading is shown. After `max(3 × fetch interval, 60 s)` it is replaced by `******`.
+- `******`: the sensor is not configured, missing, or reporting `unknown`/`unavailable`.
+- `--`: no data has arrived yet.
 
 ---
 
@@ -173,8 +183,14 @@ emon -h
 
 **Connection issues?**
 - Verify Home Assistant URL is accessible
-- Check token is valid and not expired
 - Ensure Home Assistant is running
+- Network errors are retried automatically with backoff up to 30 s
+
+**AUTHENTICATION FAILED?**
+- The token was rejected (HTTP 401/403). Create a new long-lived token, put it in the config, then press `r`. emon does not retry a rejected token on its own.
+
+**Terminal left in a strange state?**
+- emon restores the terminal on quit, on errors and on SIGTERM/SIGHUP/SIGINT. If a terminal is ever left broken, type `reset` and press Enter.
 
 **History chart empty?**
 - Increase `history_duration` in config

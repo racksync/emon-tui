@@ -1,5 +1,6 @@
 # Home Assistant Configuration
-# Copy this file to config.toml and fill in your details
+# emon reads this from ~/.emon/config.toml (or the path given with -c).
+# Set url and token, then map the entity ids to your sensors.
 
 [home_assistant]
 url = "http://homeassistant.local:8123"
