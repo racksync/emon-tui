@@ -7,6 +7,15 @@ use std::collections::{HashMap, HashSet};
 pub struct EntityState {
     pub entity_id: String,
     pub state: String,
+    /// Only the unit is read; every other attribute is skipped.
+    #[serde(default)]
+    pub attributes: Attributes,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct Attributes {
+    #[serde(default)]
+    pub unit_of_measurement: Option<String>,
 }
 
 pub struct HomeAssistant {

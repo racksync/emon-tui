@@ -90,48 +90,51 @@ impl EntityAvailability {
     /// sensor therefore redacts to "******" in the UI instead of rendering a
     /// fake live 0.0.
     fn from_states(states: &HashMap<String, EntityState>, e: &Entities) -> Self {
-        let on = |id: &Option<String>| live_state(states, id).is_some();
+        let ok: HashMap<&str, bool> = optional_sensors(e)
+            .into_iter()
+            .map(|(key, id, kind)| (key, reading(states, id, kind).is_some()))
+            .collect();
         EntityAvailability {
-            load_current: on(&e.load_current),
-            battery_power: on(&e.battery_power),
-            battery_voltage: on(&e.battery_voltage),
-            battery_soc: on(&e.battery_soc),
-            battery_temp: on(&e.battery_temp),
-            battery_current: on(&e.battery_current),
-            inverter_temp: on(&e.inverter_temp),
-            inverter_voltage: on(&e.inverter_voltage),
-            inverter_frequency: on(&e.inverter_frequency),
-            inverter_status: on(&e.inverter_status),
-            grid_voltage: on(&e.grid_voltage),
-            grid_ct_power: on(&e.grid_ct_power),
-            load_power_factor: on(&e.load_power_factor),
-            grid_power_factor: on(&e.grid_power_factor),
-            day_battery_charge: on(&e.day_battery_charge),
-            day_battery_discharge: on(&e.day_battery_discharge),
-            day_grid_import: on(&e.day_grid_import),
-            day_grid_export: on(&e.day_grid_export),
-            day_load_energy: on(&e.day_load_energy),
-            day_pv_energy: on(&e.day_pv_energy),
-            total_pv_generation: on(&e.total_pv_generation),
-            remaining_solar: on(&e.remaining_solar),
-            dc_transformer_temp: on(&e.dc_transformer_temp),
-            radiator_temp: on(&e.radiator_temp),
-            essential_power: on(&e.essential_power),
-            all_time_energy_usage_peak: on(&e.all_time_energy_usage_peak),
-            all_time_energy_usage_peak_date: on(&e.all_time_energy_usage_peak_date),
-            all_time_load_peak: on(&e.all_time_load_peak),
-            all_time_pv_power_peak: on(&e.all_time_pv_power_peak),
-            all_time_pv_power_peak_date: on(&e.all_time_pv_power_peak_date),
-            all_time_pv_yield_peak: on(&e.all_time_pv_yield_peak),
-            all_time_pv_yield_peak_date: on(&e.all_time_pv_yield_peak_date),
-            daily_pv_power_peak: on(&e.daily_pv_power_peak),
-            daily_pv_power_peak_date: on(&e.daily_pv_power_peak_date),
-            night_consume: on(&e.night_consume),
-            pv_forecast_remain: on(&e.pv_forecast_remain),
-            pv_forecast_today: on(&e.pv_forecast_today),
-            load_energy_yesterday: on(&e.load_energy_yesterday),
-            load_energy_total: on(&e.load_energy_total),
-            day_consume: on(&e.day_consume),
+            load_current: ok["load_current"],
+            load_power_factor: ok["load_power_factor"],
+            essential_power: ok["essential_power"],
+            battery_power: ok["battery_power"],
+            battery_voltage: ok["battery_voltage"],
+            battery_soc: ok["battery_soc"],
+            battery_temp: ok["battery_temp"],
+            battery_current: ok["battery_current"],
+            inverter_temp: ok["inverter_temp"],
+            inverter_voltage: ok["inverter_voltage"],
+            inverter_status: ok["inverter_status"],
+            inverter_frequency: ok["inverter_frequency"],
+            dc_transformer_temp: ok["dc_transformer_temp"],
+            radiator_temp: ok["radiator_temp"],
+            grid_voltage: ok["grid_voltage"],
+            grid_ct_power: ok["grid_ct_power"],
+            grid_power_factor: ok["grid_power_factor"],
+            day_battery_charge: ok["day_battery_charge"],
+            day_battery_discharge: ok["day_battery_discharge"],
+            day_grid_import: ok["day_grid_import"],
+            day_grid_export: ok["day_grid_export"],
+            day_load_energy: ok["day_load_energy"],
+            day_pv_energy: ok["day_pv_energy"],
+            total_pv_generation: ok["total_pv_generation"],
+            remaining_solar: ok["remaining_solar"],
+            all_time_energy_usage_peak: ok["all_time_energy_usage_peak"],
+            all_time_energy_usage_peak_date: ok["all_time_energy_usage_peak_date"],
+            all_time_load_peak: ok["all_time_load_peak"],
+            all_time_pv_power_peak: ok["all_time_pv_power_peak"],
+            all_time_pv_power_peak_date: ok["all_time_pv_power_peak_date"],
+            all_time_pv_yield_peak: ok["all_time_pv_yield_peak"],
+            all_time_pv_yield_peak_date: ok["all_time_pv_yield_peak_date"],
+            daily_pv_power_peak: ok["daily_pv_power_peak"],
+            daily_pv_power_peak_date: ok["daily_pv_power_peak_date"],
+            night_consume: ok["night_consume"],
+            day_consume: ok["day_consume"],
+            load_energy_yesterday: ok["load_energy_yesterday"],
+            load_energy_total: ok["load_energy_total"],
+            pv_forecast_remain: ok["pv_forecast_remain"],
+            pv_forecast_today: ok["pv_forecast_today"],
         }
     }
 }
@@ -597,6 +600,185 @@ async fn fetch_power_data<S: StateSource>(
 
 /// Pure half of a fetch: map one `/api/states` response onto a `PowerData`
 /// snapshot taken at `now`. No I/O and no clock reads, so it is testable.
+/// What a sensor's state means, which decides how it is parsed and which
+/// unit it is converted to at the boundary (U2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Kind {
+    /// Power, stored in W. Accepts W, kW, MW.
+    Power,
+    /// Energy, stored in kWh. Accepts Wh, kWh, MWh.
+    Energy,
+    /// Any other number, used as reported (V, A, °C, Hz, %, ...).
+    Number,
+    /// Text or a timestamp.
+    Text,
+}
+
+/// Every optional sensor: config key, configured id, kind. The single list
+/// that availability, values, the fetch filter and the missing count use.
+pub(crate) fn optional_sensors(e: &Entities) -> [(&'static str, Option<&str>, Kind); 40] {
+    use Kind::*;
+    [
+        ("load_current", e.load_current.as_deref(), Number),
+        ("load_power_factor", e.load_power_factor.as_deref(), Number),
+        ("essential_power", e.essential_power.as_deref(), Power),
+        ("battery_power", e.battery_power.as_deref(), Power),
+        ("battery_voltage", e.battery_voltage.as_deref(), Number),
+        ("battery_soc", e.battery_soc.as_deref(), Number),
+        ("battery_temp", e.battery_temp.as_deref(), Number),
+        ("battery_current", e.battery_current.as_deref(), Number),
+        ("inverter_temp", e.inverter_temp.as_deref(), Number),
+        ("inverter_voltage", e.inverter_voltage.as_deref(), Number),
+        ("inverter_status", e.inverter_status.as_deref(), Text),
+        (
+            "inverter_frequency",
+            e.inverter_frequency.as_deref(),
+            Number,
+        ),
+        (
+            "dc_transformer_temp",
+            e.dc_transformer_temp.as_deref(),
+            Number,
+        ),
+        ("radiator_temp", e.radiator_temp.as_deref(), Number),
+        ("grid_voltage", e.grid_voltage.as_deref(), Number),
+        ("grid_ct_power", e.grid_ct_power.as_deref(), Power),
+        ("grid_power_factor", e.grid_power_factor.as_deref(), Number),
+        (
+            "day_battery_charge",
+            e.day_battery_charge.as_deref(),
+            Energy,
+        ),
+        (
+            "day_battery_discharge",
+            e.day_battery_discharge.as_deref(),
+            Energy,
+        ),
+        ("day_grid_import", e.day_grid_import.as_deref(), Energy),
+        ("day_grid_export", e.day_grid_export.as_deref(), Energy),
+        ("day_load_energy", e.day_load_energy.as_deref(), Energy),
+        ("day_pv_energy", e.day_pv_energy.as_deref(), Energy),
+        (
+            "total_pv_generation",
+            e.total_pv_generation.as_deref(),
+            Energy,
+        ),
+        ("remaining_solar", e.remaining_solar.as_deref(), Energy),
+        (
+            "all_time_energy_usage_peak",
+            e.all_time_energy_usage_peak.as_deref(),
+            Energy,
+        ),
+        (
+            "all_time_energy_usage_peak_date",
+            e.all_time_energy_usage_peak_date.as_deref(),
+            Text,
+        ),
+        ("all_time_load_peak", e.all_time_load_peak.as_deref(), Power),
+        (
+            "all_time_pv_power_peak",
+            e.all_time_pv_power_peak.as_deref(),
+            Power,
+        ),
+        (
+            "all_time_pv_power_peak_date",
+            e.all_time_pv_power_peak_date.as_deref(),
+            Text,
+        ),
+        (
+            "all_time_pv_yield_peak",
+            e.all_time_pv_yield_peak.as_deref(),
+            Energy,
+        ),
+        (
+            "all_time_pv_yield_peak_date",
+            e.all_time_pv_yield_peak_date.as_deref(),
+            Text,
+        ),
+        (
+            "daily_pv_power_peak",
+            e.daily_pv_power_peak.as_deref(),
+            Power,
+        ),
+        (
+            "daily_pv_power_peak_date",
+            e.daily_pv_power_peak_date.as_deref(),
+            Text,
+        ),
+        ("night_consume", e.night_consume.as_deref(), Energy),
+        ("day_consume", e.day_consume.as_deref(), Energy),
+        (
+            "load_energy_yesterday",
+            e.load_energy_yesterday.as_deref(),
+            Energy,
+        ),
+        ("load_energy_total", e.load_energy_total.as_deref(), Energy),
+        (
+            "pv_forecast_remain",
+            e.pv_forecast_remain.as_deref(),
+            Energy,
+        ),
+        ("pv_forecast_today", e.pv_forecast_today.as_deref(), Energy),
+    ]
+}
+
+/// A finite number, or None for anything else (Z7: "N/A" or "NaN" is not
+/// a reading of 0).
+fn parse_number(state: &str) -> Option<f64> {
+    state.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Convert `value` reported in `unit` to the base unit of `kind` (W for
+/// power, kWh for energy). A missing unit means the base unit; a unit that
+/// does not fit the kind (e.g. kWh on a power sensor) is not a reading.
+pub(crate) fn to_base_unit(value: f64, unit: Option<&str>, kind: Kind) -> Option<f64> {
+    let unit = unit.map(str::trim).filter(|u| !u.is_empty());
+    let factor = match (kind, unit) {
+        (Kind::Power, None) => 1.0,
+        (Kind::Power, Some(u)) => match u.to_ascii_lowercase().as_str() {
+            "w" => 1.0,
+            "kw" => 1e3,
+            "mw" => 1e6,
+            _ => return None,
+        },
+        (Kind::Energy, None) => 1.0,
+        (Kind::Energy, Some(u)) => match u.to_ascii_lowercase().as_str() {
+            "wh" => 1e-3,
+            "kwh" => 1.0,
+            "mwh" => 1e3,
+            _ => return None,
+        },
+        (Kind::Number | Kind::Text, _) => 1.0,
+    };
+    Some(value * factor)
+}
+
+/// A usable reading of one sensor.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Value<'a> {
+    Num(f64),
+    Text(&'a str),
+}
+
+/// The usable reading of `id` as `kind`, or None when it is not configured,
+/// absent, an invalid marker, not a number, or in a unit that does not fit.
+pub(crate) fn reading<'a>(
+    states: &'a HashMap<String, EntityState>,
+    id: Option<&str>,
+    kind: Kind,
+) -> Option<Value<'a>> {
+    let entity = states.get(id.filter(|i| !i.trim().is_empty())?)?;
+    let state = entity.state.as_str();
+    if is_invalid_state(state) {
+        return None;
+    }
+    if kind == Kind::Text {
+        return Some(Value::Text(state));
+    }
+    let unit = entity.attributes.unit_of_measurement.as_deref();
+    to_base_unit(parse_number(state)?, unit, kind).map(Value::Num)
+}
+
 pub(crate) fn snapshot_from_states(
     states: &HashMap<String, EntityState>,
     config: &Config,
@@ -604,17 +786,26 @@ pub(crate) fn snapshot_from_states(
     now: Instant,
 ) -> FetchOutcome {
     let entities = &config.home_assistant.entities;
-    let wanted = configured_entity_ids(entities);
-    let missing = unavailable_entities(states, &wanted);
-
     let tz = config.home_assistant.timezone();
-    let num = |id: &Option<String>| -> f64 {
-        live_state(states, id)
-            .map(parse_entity_value)
-            .unwrap_or(0.0)
+    let sensors = optional_sensors(entities);
+    let values: HashMap<&str, Option<Value>> = sensors
+        .iter()
+        .map(|(key, id, kind)| (*key, reading(states, *id, *kind)))
+        .collect();
+    let num = |key: &str| -> f64 {
+        match values[key] {
+            Some(Value::Num(v)) => v,
+            _ => 0.0,
+        }
     };
-    let date = |id: &Option<String>| -> String {
-        live_state(states, id)
+    let text = |key: &str| -> Option<&str> {
+        match values[key] {
+            Some(Value::Text(t)) => Some(t),
+            _ => None,
+        }
+    };
+    let date = |key: &str| -> String {
+        text(key)
             .map(|s| parse_entity_date(s, tz))
             .unwrap_or_default()
     };
@@ -622,11 +813,10 @@ pub(crate) fn snapshot_from_states(
         config.home_assistant.fetch_interval_ms(),
     ));
     let required = |id: &str, prev: Option<(f64, Hold, Instant)>| -> (f64, Hold) {
-        let live = states
-            .get(id)
-            .map(|s| s.state.as_str())
-            .filter(|s| !is_invalid_state(s))
-            .map(parse_entity_value);
+        let live = match reading(states, Some(id), Kind::Power) {
+            Some(Value::Num(v)) => Some(v),
+            _ => None,
+        };
         resolve_required(live, prev, now, limit)
     };
 
@@ -659,50 +849,50 @@ pub(crate) fn snapshot_from_states(
         grid_import,
         grid_export,
         load,
-        load_current: num(&entities.load_current),
+        load_current: num("load_current"),
         available: EntityAvailability::from_states(states, entities),
-        battery_power: num(&entities.battery_power),
-        battery_voltage: num(&entities.battery_voltage),
-        battery_soc: num(&entities.battery_soc),
-        battery_temp: num(&entities.battery_temp),
-        battery_current: num(&entities.battery_current),
-        inverter_temp: num(&entities.inverter_temp),
-        inverter_voltage: num(&entities.inverter_voltage),
-        inverter_frequency: num(&entities.inverter_frequency),
-        inverter_status: live_state(states, &entities.inverter_status)
+        battery_power: num("battery_power"),
+        battery_voltage: num("battery_voltage"),
+        battery_soc: num("battery_soc"),
+        battery_temp: num("battery_temp"),
+        battery_current: num("battery_current"),
+        inverter_temp: num("inverter_temp"),
+        inverter_voltage: num("inverter_voltage"),
+        inverter_frequency: num("inverter_frequency"),
+        inverter_status: text("inverter_status")
             .map(str::to_string)
             .unwrap_or_else(|| "Unknown".to_string()),
-        grid_voltage: num(&entities.grid_voltage),
-        grid_ct_power: num(&entities.grid_ct_power),
-        load_power_factor: num(&entities.load_power_factor),
-        grid_power_factor: num(&entities.grid_power_factor),
-        day_battery_charge: num(&entities.day_battery_charge),
-        day_battery_discharge: num(&entities.day_battery_discharge),
-        day_grid_import: num(&entities.day_grid_import),
-        day_grid_export: num(&entities.day_grid_export),
-        day_load_energy: num(&entities.day_load_energy),
-        day_pv_energy: num(&entities.day_pv_energy),
-        total_pv_generation: num(&entities.total_pv_generation),
-        remaining_solar: num(&entities.remaining_solar),
-        dc_transformer_temp: num(&entities.dc_transformer_temp),
-        radiator_temp: num(&entities.radiator_temp),
-        essential_power: num(&entities.essential_power),
-        all_time_energy_usage_peak: num(&entities.all_time_energy_usage_peak),
-        all_time_energy_usage_peak_date: date(&entities.all_time_energy_usage_peak_date),
-        all_time_load_peak: num(&entities.all_time_load_peak),
-        all_time_pv_power_peak: num(&entities.all_time_pv_power_peak),
-        all_time_pv_power_peak_date: date(&entities.all_time_pv_power_peak_date),
-        all_time_pv_yield_peak: num(&entities.all_time_pv_yield_peak),
-        all_time_pv_yield_peak_date: date(&entities.all_time_pv_yield_peak_date),
-        daily_pv_power_peak: num(&entities.daily_pv_power_peak),
-        daily_pv_power_peak_date: date(&entities.daily_pv_power_peak_date),
+        grid_voltage: num("grid_voltage"),
+        grid_ct_power: num("grid_ct_power"),
+        load_power_factor: num("load_power_factor"),
+        grid_power_factor: num("grid_power_factor"),
+        day_battery_charge: num("day_battery_charge"),
+        day_battery_discharge: num("day_battery_discharge"),
+        day_grid_import: num("day_grid_import"),
+        day_grid_export: num("day_grid_export"),
+        day_load_energy: num("day_load_energy"),
+        day_pv_energy: num("day_pv_energy"),
+        total_pv_generation: num("total_pv_generation"),
+        remaining_solar: num("remaining_solar"),
+        dc_transformer_temp: num("dc_transformer_temp"),
+        radiator_temp: num("radiator_temp"),
+        essential_power: num("essential_power"),
+        all_time_energy_usage_peak: num("all_time_energy_usage_peak"),
+        all_time_energy_usage_peak_date: date("all_time_energy_usage_peak_date"),
+        all_time_load_peak: num("all_time_load_peak"),
+        all_time_pv_power_peak: num("all_time_pv_power_peak"),
+        all_time_pv_power_peak_date: date("all_time_pv_power_peak_date"),
+        all_time_pv_yield_peak: num("all_time_pv_yield_peak"),
+        all_time_pv_yield_peak_date: date("all_time_pv_yield_peak_date"),
+        daily_pv_power_peak: num("daily_pv_power_peak"),
+        daily_pv_power_peak_date: date("daily_pv_power_peak_date"),
         load_ratio,
-        night_consume: num(&entities.night_consume),
-        pv_forecast_remain: num(&entities.pv_forecast_remain),
-        pv_forecast_today: num(&entities.pv_forecast_today),
-        load_energy_yesterday: num(&entities.load_energy_yesterday),
-        load_energy_total: num(&entities.load_energy_total),
-        day_consume: num(&entities.day_consume),
+        night_consume: num("night_consume"),
+        pv_forecast_remain: num("pv_forecast_remain"),
+        pv_forecast_today: num("pv_forecast_today"),
+        load_energy_yesterday: num("load_energy_yesterday"),
+        load_energy_total: num("load_energy_total"),
+        day_consume: num("day_consume"),
         timestamp: now,
         holds: RequiredHolds {
             solar: solar_hold,
@@ -712,33 +902,30 @@ pub(crate) fn snapshot_from_states(
         },
     };
 
-    FetchOutcome { data, missing }
-}
+    // Configured sensors with no usable reading: absent, invalid marker,
+    // not a number, or a unit that does not fit. Sorted for display.
+    let mut missing: Vec<String> = [
+        (&entities.solar_production, solar_hold),
+        (&entities.grid_import, grid_import_hold),
+        (&entities.grid_export, grid_export_hold),
+        (&entities.load_consumption, load_hold),
+    ]
+    .into_iter()
+    .filter(|(_, hold)| !hold.is_live())
+    .map(|(id, _)| id.clone())
+    .chain(
+        sensors
+            .iter()
+            .filter(|(key, id, _)| {
+                id.is_some_and(|i| !i.trim().is_empty()) && values[key].is_none()
+            })
+            .filter_map(|(_, id, _)| id.map(str::to_string)),
+    )
+    .collect();
+    missing.sort();
+    missing.dedup();
 
-/// Configured entity ids not delivering a usable reading in a fetch: either
-/// absent from the response, or present but reporting an invalid marker state
-/// ("unavailable", "unknown", ...). This is exactly the set the UI redacts to
-/// "******" (optional sensors) or silently holds at last-known-good (the four
-/// required sensors), so the header's unavailable count never disagrees with
-/// what is actually shown — a broken required sensor is surfaced here, not
-/// hidden behind a LIVE badge. The returned ids are sorted for stable display.
-fn unavailable_entities(
-    states: &HashMap<String, EntityState>,
-    wanted: &HashSet<String>,
-) -> Vec<String> {
-    let mut ids: Vec<String> = wanted
-        .iter()
-        .filter(|id| {
-            states
-                .get(id.as_str())
-                .map(|s| s.state.as_str())
-                .filter(|s| !is_invalid_state(s))
-                .is_none()
-        })
-        .cloned()
-        .collect();
-    ids.sort();
-    ids
+    FetchOutcome { data, missing }
 }
 
 /// Home Assistant marker states meaning "no valid reading" (case-insensitive,
@@ -749,19 +936,6 @@ fn is_invalid_state(state: &str) -> bool {
         state.trim().to_ascii_lowercase().as_str(),
         "" | "unknown" | "unavailable" | "none" | "null"
     )
-}
-
-/// Look up an optional entity id in the fetched state map, returning its raw
-/// state string only when the entity is configured, present in the map, and
-/// carrying a valid (non-marker) state.
-fn live_state<'a>(
-    states: &'a HashMap<String, EntityState>,
-    id: &Option<String>,
-) -> Option<&'a str> {
-    id.as_deref()
-        .and_then(|id| states.get(id))
-        .map(|s| s.state.as_str())
-        .filter(|s| !is_invalid_state(s))
 }
 
 /// Delay before the next fetch: the configured interval while healthy, then
@@ -797,18 +971,6 @@ pub fn clock_jump_detected(
         Err(backwards) => backwards.saturating_add(monotonic_elapsed),
     };
     divergence > CLOCK_JUMP_THRESHOLD
-}
-
-/// Parse a Home Assistant numeric entity state into an `f64`.
-/// Any non-numeric state (e.g. "unknown", "unavailable", "") yields `0.0`.
-/// Non-finite values ("NaN", "inf") also yield `0.0` — they would otherwise
-/// poison gauge ratios and chart axis math downstream.
-fn parse_entity_value(state: &str) -> f64 {
-    state
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0)
 }
 
 /// Parse a date string from a Home Assistant entity state into a display string.
@@ -863,63 +1025,23 @@ fn parse_entity_date(state: &str, tz: Tz) -> String {
 /// optional sensor that is `Some` in the config. Used to filter the
 /// `/api/states` response down to only the entities the app displays.
 fn configured_entity_ids(entities: &Entities) -> HashSet<String> {
-    let required = [
-        &entities.solar_production,
-        &entities.grid_import,
-        &entities.grid_export,
-        &entities.load_consumption,
-    ];
-    let optional = [
-        &entities.load_current,
-        &entities.battery_power,
-        &entities.battery_voltage,
-        &entities.battery_soc,
-        &entities.battery_temp,
-        &entities.battery_current,
-        &entities.inverter_temp,
-        &entities.inverter_voltage,
-        &entities.inverter_status,
-        &entities.grid_voltage,
-        &entities.grid_ct_power,
-        &entities.inverter_frequency,
-        &entities.load_power_factor,
-        &entities.grid_power_factor,
-        &entities.day_battery_charge,
-        &entities.day_battery_discharge,
-        &entities.day_grid_import,
-        &entities.day_grid_export,
-        &entities.day_load_energy,
-        &entities.day_pv_energy,
-        &entities.total_pv_generation,
-        &entities.remaining_solar,
-        &entities.dc_transformer_temp,
-        &entities.radiator_temp,
-        &entities.essential_power,
-        &entities.all_time_energy_usage_peak,
-        &entities.all_time_energy_usage_peak_date,
-        &entities.all_time_load_peak,
-        &entities.all_time_pv_power_peak,
-        &entities.all_time_pv_power_peak_date,
-        &entities.all_time_pv_yield_peak,
-        &entities.all_time_pv_yield_peak_date,
-        &entities.daily_pv_power_peak,
-        &entities.daily_pv_power_peak_date,
-        &entities.night_consume,
-        &entities.pv_forecast_remain,
-        &entities.pv_forecast_today,
-        &entities.load_energy_yesterday,
-        &entities.load_energy_total,
-        &entities.day_consume,
-    ];
-
-    required
-        .into_iter()
-        .cloned()
-        .chain(optional.into_iter().filter_map(|e| e.clone()))
-        // An optional id set to "" means not configured, not a sensor that
-        // is permanently missing (C2).
-        .filter(|id| !id.trim().is_empty())
-        .collect()
+    [
+        entities.solar_production.as_str(),
+        entities.grid_import.as_str(),
+        entities.grid_export.as_str(),
+        entities.load_consumption.as_str(),
+    ]
+    .into_iter()
+    .chain(
+        optional_sensors(entities)
+            .into_iter()
+            .filter_map(|(_, id, _)| id),
+    )
+    // An optional id set to "" means not configured, not a sensor that
+    // is permanently missing (C2).
+    .filter(|id| !id.trim().is_empty())
+    .map(str::to_string)
+    .collect()
 }
 
 /// Drop entries from the front of `items` whose timestamp is older than
@@ -969,6 +1091,7 @@ pub(crate) mod test_fixtures {
                     EntityState {
                         entity_id: id,
                         state: (*state).to_string(),
+                        attributes: Default::default(),
                     },
                 )
             })
@@ -979,6 +1102,91 @@ pub(crate) mod test_fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state_with_unit(state: &str, unit: Option<&str>) -> HashMap<String, EntityState> {
+        let mut m = HashMap::new();
+        m.insert(
+            "sensor.x".to_string(),
+            EntityState {
+                entity_id: "sensor.x".to_string(),
+                state: state.to_string(),
+                attributes: crate::homeassistant::Attributes {
+                    unit_of_measurement: unit.map(str::to_string),
+                },
+            },
+        );
+        m
+    }
+
+    #[test]
+    fn parse_number_accepts_only_finite_numbers() {
+        assert_eq!(parse_number("42"), Some(42.0));
+        assert_eq!(parse_number(" -1234.5 "), Some(-1234.5));
+        for bad in ["", "unknown", "abc", "N/A", "NaN", "inf", "-inf"] {
+            assert_eq!(parse_number(bad), None, "{bad}");
+        }
+    }
+
+    // U2: units are converted at the boundary from unit_of_measurement.
+    #[test]
+    fn units_are_converted_to_w_and_kwh() {
+        assert_eq!(to_base_unit(5.2, Some("kW"), Kind::Power), Some(5200.0));
+        assert_eq!(to_base_unit(5200.0, Some("W"), Kind::Power), Some(5200.0));
+        assert_eq!(to_base_unit(5200.0, None, Kind::Power), Some(5200.0));
+        assert_eq!(to_base_unit(1500.0, Some("Wh"), Kind::Energy), Some(1.5));
+        assert_eq!(to_base_unit(1.5, Some("MWh"), Kind::Energy), Some(1500.0));
+        // An energy sensor mapped to a power key is not a power reading.
+        assert_eq!(to_base_unit(12.0, Some("kWh"), Kind::Power), None);
+        assert_eq!(to_base_unit(52.4, Some("V"), Kind::Number), Some(52.4));
+    }
+
+    // Z7: a configured sensor is usable only with a valid reading.
+    #[test]
+    fn reading_rejects_markers_garbage_and_wrong_units() {
+        let r = |state: &str, unit: Option<&str>, kind| {
+            reading(&state_with_unit(state, unit), Some("sensor.x"), kind).map(|v| match v {
+                Value::Num(n) => Ok(n),
+                Value::Text(t) => Err(t.to_string()),
+            })
+        };
+        assert_eq!(r("5.2", Some("kW"), Kind::Power), Some(Ok(5200.0)));
+        assert_eq!(r("unavailable", None, Kind::Power), None);
+        assert_eq!(r("N/A", None, Kind::Number), None);
+        assert_eq!(r("NaN", None, Kind::Energy), None);
+        assert_eq!(r("3", Some("kWh"), Kind::Power), None);
+        assert_eq!(
+            r("Normal", None, Kind::Text),
+            Some(Err("Normal".to_string()))
+        );
+        assert_eq!(
+            reading(&state_with_unit("1", None), None, Kind::Number),
+            None
+        );
+        assert_eq!(
+            reading(&state_with_unit("1", None), Some(""), Kind::Number),
+            None
+        );
+        assert_eq!(
+            reading(&state_with_unit("1", None), Some("sensor.y"), Kind::Number),
+            None
+        );
+    }
+
+    #[test]
+    fn snapshot_converts_kw_sensors_and_counts_bad_ones_missing() {
+        let config = crate::config::example_config();
+        let mut map = super::test_fixtures::states(&config, &[]);
+        let solar = &config.home_assistant.entities.solar_production;
+        let s = map.get_mut(solar).unwrap();
+        s.state = "5.2".into();
+        s.attributes.unit_of_measurement = Some("kW".into());
+        let soc_id = config.home_assistant.entities.battery_soc.clone().unwrap();
+        map.get_mut(&soc_id).unwrap().state = "N/A".into();
+        let out = snapshot_from_states(&map, &config, None, Instant::now());
+        assert_eq!(out.data.solar, 5200.0);
+        assert!(!out.data.available.battery_soc);
+        assert_eq!(out.missing, vec![soc_id]);
+    }
 
     #[test]
     fn required_sensor_holds_then_expires() {
@@ -1360,36 +1568,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_entity_value_plain_number() {
-        assert_eq!(parse_entity_value("42"), 42.0);
-        assert_eq!(parse_entity_value("3.5"), 3.5);
-        assert_eq!(parse_entity_value("0"), 0.0);
-    }
-
-    #[test]
-    fn parse_entity_value_negative() {
-        assert_eq!(parse_entity_value("-1234.5"), -1234.5);
-    }
-
-    #[test]
-    fn parse_entity_value_invalid_states_yield_zero() {
-        // Non-numeric states all fall back to 0.0.
-        assert_eq!(parse_entity_value("unavailable"), 0.0);
-        assert_eq!(parse_entity_value("unknown"), 0.0);
-        assert_eq!(parse_entity_value(""), 0.0);
-        assert_eq!(parse_entity_value("abc"), 0.0);
-    }
-
-    #[test]
-    fn parse_entity_value_non_finite_yields_zero() {
-        // NaN/inf parse as valid f64 but would poison gauge ratios and chart
-        // axis loops downstream, so they are filtered to 0.0.
-        assert_eq!(parse_entity_value("NaN"), 0.0);
-        assert_eq!(parse_entity_value("inf"), 0.0);
-        assert_eq!(parse_entity_value("-inf"), 0.0);
-    }
-
-    #[test]
     fn parse_entity_date_invalid_states_yield_empty() {
         let tz = chrono_tz::UTC;
         for s in [
@@ -1589,76 +1767,5 @@ mod tests {
         for s in ["0", "42.5", "-1", "on", "charging"] {
             assert!(!is_invalid_state(s), "state {s:?}");
         }
-    }
-
-    #[test]
-    fn live_state_filters_unconfigured_missing_and_invalid() {
-        let mut states: HashMap<String, EntityState> = HashMap::new();
-        states.insert(
-            "sensor.good".to_string(),
-            EntityState {
-                entity_id: "sensor.good".to_string(),
-                state: "42".to_string(),
-            },
-        );
-        states.insert(
-            "sensor.dead".to_string(),
-            EntityState {
-                entity_id: "sensor.dead".to_string(),
-                state: "unavailable".to_string(),
-            },
-        );
-
-        assert_eq!(
-            live_state(&states, &Some("sensor.good".to_string())),
-            Some("42")
-        );
-        // Present but reporting an invalid marker state.
-        assert_eq!(live_state(&states, &Some("sensor.dead".to_string())), None);
-        // Configured but absent from the response.
-        assert_eq!(
-            live_state(&states, &Some("sensor.absent".to_string())),
-            None
-        );
-        // Unconfigured.
-        assert_eq!(live_state(&states, &None), None);
-    }
-
-    #[test]
-    fn unavailable_entities_counts_absent_and_invalid() {
-        let mut states: HashMap<String, EntityState> = HashMap::new();
-        for (id, state) in [
-            ("sensor.good", "42"),
-            ("sensor.dead", "unavailable"),
-            ("sensor.blank", ""),
-        ] {
-            states.insert(
-                id.to_string(),
-                EntityState {
-                    entity_id: id.to_string(),
-                    state: state.to_string(),
-                },
-            );
-        }
-
-        let wanted: HashSet<String> = [
-            "sensor.good",   // present + valid -> usable
-            "sensor.dead",   // present but invalid marker -> unavailable
-            "sensor.blank",  // present but empty -> unavailable
-            "sensor.absent", // configured but missing from response -> unavailable
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-
-        // The good sensor is excluded; the other three are surfaced, sorted.
-        assert_eq!(
-            unavailable_entities(&states, &wanted),
-            vec![
-                "sensor.absent".to_string(),
-                "sensor.blank".to_string(),
-                "sensor.dead".to_string(),
-            ]
-        );
     }
 }

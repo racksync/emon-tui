@@ -155,6 +155,7 @@ impl DemoSource {
                     EntityState {
                         entity_id: id,
                         state,
+                        attributes: Default::default(),
                     },
                 )
             })
