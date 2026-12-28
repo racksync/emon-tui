@@ -612,8 +612,7 @@ fn render_charts(f: &mut Frame, app: &AppState, area: Rect) {
     };
 
     let history_display = app.get_history_duration_display();
-    let (time_value, _time_unit, time_label) = app.get_history_time_unit();
-    let label_max = time_value * coverage;
+    let (time_label, time_labels) = time_axis(window_secs * coverage);
     let title = format!(" POWER HISTORY ({}) ", history_display);
 
     let chart = Chart::new(vec![
@@ -643,13 +642,7 @@ fn render_charts(f: &mut Frame, app: &AppState, area: Rect) {
             .title(time_label)
             .style(theme::dim())
             .bounds([0.0, x_max])
-            .labels(vec![
-                Span::raw("0"),
-                Span::raw(format!("{:.1}", label_max * 0.25)),
-                Span::raw(format!("{:.1}", label_max * 0.5)),
-                Span::raw(format!("{:.1}", label_max * 0.75)),
-                Span::raw(format!("{:.1}", label_max)),
-            ]),
+            .labels(time_labels.into_iter().map(Span::raw).collect::<Vec<_>>()),
     )
     .y_axis(
         Axis::default()
@@ -1679,6 +1672,132 @@ fn render_terminal_too_small(f: &mut Frame, area: Rect, min_width: u16, min_heig
 
     f.render_widget(Clear, popup_area);
     f.render_widget(paragraph, popup_area);
+}
+
+/// X-axis title and five evenly spaced labels for a history span of
+/// `span_secs`. The unit follows the span (s up to 3 min, min up to 3 h,
+/// then h) and the decimals follow the label step, so a span of a few
+/// seconds never collapses into a row of "0.0".
+fn time_axis(span_secs: f64) -> (&'static str, [String; 5]) {
+    let span_secs = if span_secs.is_finite() {
+        span_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let (title, span) = if span_secs <= 180.0 {
+        ("Time (s)", span_secs)
+    } else if span_secs <= 3.0 * 3600.0 {
+        ("Time (min)", span_secs / 60.0)
+    } else {
+        ("Time (h)", span_secs / 3600.0)
+    };
+    let step = span / 4.0;
+    let decimals = if step < 1.0 {
+        2
+    } else if step < 10.0 && step.fract() != 0.0 {
+        1
+    } else {
+        0
+    };
+    let labels = std::array::from_fn(|i| {
+        if i == 0 {
+            "0".to_string()
+        } else {
+            format!("{:.*}", decimals, step * i as f64)
+        }
+    });
+    (title, labels)
+}
+
+#[cfg(test)]
+mod time_axis_tests {
+    use super::time_axis;
+
+    fn labels(span: f64) -> (&'static str, Vec<String>) {
+        let (t, l) = time_axis(span);
+        (t, l.to_vec())
+    }
+
+    #[test]
+    fn short_span_keeps_resolution() {
+        assert_eq!(
+            labels(1.0),
+            (
+                "Time (s)",
+                vec![
+                    "0".into(),
+                    "0.25".into(),
+                    "0.50".into(),
+                    "0.75".into(),
+                    "1.00".into()
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn full_windows_use_whole_numbers() {
+        assert_eq!(labels(60.0).1, ["0", "15", "30", "45", "60"]);
+        assert_eq!(
+            labels(120.0),
+            (
+                "Time (s)",
+                vec![
+                    "0".into(),
+                    "30".into(),
+                    "60".into(),
+                    "90".into(),
+                    "120".into()
+                ]
+            )
+        );
+        assert_eq!(
+            labels(600.0),
+            (
+                "Time (min)",
+                vec![
+                    "0".into(),
+                    "2.5".into(),
+                    "5.0".into(),
+                    "7.5".into(),
+                    "10.0".into()
+                ]
+            )
+        );
+        assert_eq!(
+            labels(3600.0),
+            (
+                "Time (min)",
+                vec![
+                    "0".into(),
+                    "15".into(),
+                    "30".into(),
+                    "45".into(),
+                    "60".into()
+                ]
+            )
+        );
+        assert_eq!(
+            labels(48.0 * 3600.0),
+            (
+                "Time (h)",
+                vec![
+                    "0".into(),
+                    "12".into(),
+                    "24".into(),
+                    "36".into(),
+                    "48".into()
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn degenerate_spans_do_not_panic() {
+        assert_eq!(labels(0.0).1, ["0", "0.00", "0.00", "0.00", "0.00"]);
+        assert_eq!(labels(f64::NAN).0, "Time (s)");
+        assert_eq!(labels(-5.0).1[4], "0.00");
+    }
 }
 
 #[cfg(test)]

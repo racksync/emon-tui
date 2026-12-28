@@ -264,29 +264,6 @@ impl HomeAssistantConfig {
         let seconds = self.history_seconds.unwrap_or(120);
         format!("{}s", seconds)
     }
-
-    /// Get history time unit info for X-axis display
-    /// Returns (value, unit_display, unit_label) tuple
-    /// Examples: ("3", "min", "Time (min)"), ("1", "h", "Time (h)"), ("180", "s", "Time (s)")
-    pub fn get_history_time_unit(&self) -> (f64, String, String) {
-        // If history_duration is set, parse it
-        if let Some(duration_str) = &self.history_duration {
-            if let Some((value, unit)) = parse_duration_parts(duration_str) {
-                let unit_display = match unit.to_lowercase().as_str() {
-                    "s" | "sec" | "secs" | "second" | "seconds" => "s",
-                    "m" | "min" | "mins" | "minute" | "minutes" => "min",
-                    "h" | "hr" | "hrs" | "hour" | "hours" => "h",
-                    _ => unit.as_str(),
-                };
-                let label = format!("Time ({})", unit_display);
-                return (value, unit_display.to_string(), label);
-            }
-        }
-
-        // Fall back to history_seconds
-        let seconds = self.history_seconds.unwrap_or(120) as f64;
-        (seconds, "s".to_string(), "Time (s)".to_string())
-    }
 }
 
 /// Format duration string for display
@@ -345,27 +322,6 @@ fn parse_duration(duration_str: &str) -> Option<usize> {
 
     Some((number * multiplier) as usize)
 }
-
-/// Parse duration string into (number, unit) parts
-/// Examples: "3m" -> (3.0, "m"), "1h" -> (1.0, "h"), "180s" -> (180.0, "s")
-fn parse_duration_parts(duration_str: &str) -> Option<(f64, String)> {
-    let duration_str = duration_str.trim();
-
-    if duration_str.is_empty() {
-        return None;
-    }
-
-    // Find where the unit starts (first non-digit character)
-    let split_pos = duration_str
-        .chars()
-        .position(|c| !c.is_ascii_digit() && c != '.')?;
-
-    let (number_str, unit_str) = duration_str.split_at(split_pos);
-    let number: f64 = number_str.parse().ok()?;
-
-    Some((number, unit_str.to_string()))
-}
-
 #[derive(Debug, Deserialize, Clone)]
 pub struct Entities {
     // Core power sensors

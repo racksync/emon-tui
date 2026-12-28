@@ -368,10 +368,6 @@ impl AppState {
     pub fn get_history_duration_display(&self) -> String {
         self.config.home_assistant.get_history_duration_display()
     }
-
-    pub fn get_history_time_unit(&self) -> (f64, String, String) {
-        self.config.home_assistant.get_history_time_unit()
-    }
 }
 
 /// Background fetch loop, spawned once at startup. Owns the HTTP client and a
