@@ -81,3 +81,21 @@ impl HomeAssistant {
         Ok(map)
     }
 }
+
+/// Where the fetch loop gets entity states from: Home Assistant in normal
+/// runs, a synthetic generator in `--demo`, a fake in tests.
+pub trait StateSource: Send + Sync + 'static {
+    fn get_all_states(
+        &self,
+        wanted: &HashSet<String>,
+    ) -> impl std::future::Future<Output = Result<HashMap<String, EntityState>>> + Send;
+}
+
+impl StateSource for HomeAssistant {
+    fn get_all_states(
+        &self,
+        wanted: &HashSet<String>,
+    ) -> impl std::future::Future<Output = Result<HashMap<String, EntityState>>> + Send {
+        HomeAssistant::get_all_states(self, wanted)
+    }
+}

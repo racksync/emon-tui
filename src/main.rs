@@ -1,4 +1,5 @@
 mod config;
+mod demo;
 mod homeassistant;
 mod state;
 mod ui;
@@ -35,6 +36,13 @@ struct Args {
     #[arg(short, long, help = "Path to custom config file")]
     config: Option<PathBuf>,
 
+    #[arg(
+        long,
+        conflicts_with = "config",
+        help = "Show synthetic data; no Home Assistant, config file or token needed"
+    )]
+    demo: bool,
+
     #[arg(short = 'h', long, action = clap::ArgAction::Help, help = "Print help information")]
     help: (),
 
@@ -46,10 +54,16 @@ struct Args {
 async fn main() -> Result<()> {
     let args = Args::parse();
 
-    let config = config::load_config_at(args.config.as_deref())?;
-    // Validate config before touching the terminal so failures print to stderr
-    // and exit non-zero without corrupting the user's terminal.
-    config.validate()?;
+    // Demo mode never reads or creates a config file.
+    let config = if args.demo {
+        config::demo_config()
+    } else {
+        let config = config::load_config_at(args.config.as_deref())?;
+        // Validate config before touching the terminal so failures print to
+        // stderr and exit non-zero without corrupting the user's terminal.
+        config.validate()?;
+        config
+    };
     let config_path = args.config.clone();
 
     // Install a panic hook (before entering raw mode) that restores the terminal
@@ -67,10 +81,6 @@ async fn main() -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let ha = Arc::new(homeassistant::HomeAssistant::new(
-        config.home_assistant.url.clone(),
-        config.home_assistant.token.clone(),
-    ));
     let task_config = config.clone();
     let mut app = state::AppState::new(config, config_path);
 
@@ -83,7 +93,26 @@ async fn main() -> Result<()> {
     // at the configured interval, backing off exponentially on failures.
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (result_tx, mut result_rx) = mpsc::channel(8);
-    tokio::spawn(state::run_fetch_loop(ha, task_config, cmd_rx, result_tx));
+    if args.demo {
+        let source = Arc::new(demo::DemoSource::new(task_config.clone()));
+        tokio::spawn(state::run_fetch_loop(
+            source,
+            task_config,
+            cmd_rx,
+            result_tx,
+        ));
+    } else {
+        let source = Arc::new(homeassistant::HomeAssistant::new(
+            task_config.home_assistant.url.clone(),
+            task_config.home_assistant.token.clone(),
+        ));
+        tokio::spawn(state::run_fetch_loop(
+            source,
+            task_config,
+            cmd_rx,
+            result_tx,
+        ));
+    }
 
     // UI refresh rate for counter updates (100ms for smooth counting).
     let ui_refresh_rate = Duration::from_millis(100);

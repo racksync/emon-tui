@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::config::{Config, Entities};
-use crate::homeassistant::{EntityState, HomeAssistant};
+use crate::homeassistant::{EntityState, StateSource};
 
 /// Hard cap on history entries, enforced after time-based pruning. Protects
 /// against unbounded memory growth if the time-based window ever admits more
@@ -378,8 +378,8 @@ impl AppState {
 /// Consecutive failures back off exponentially (capped at 30s) so a down Home
 /// Assistant is not hammered 10x/second in realtime mode. Exits when either
 /// channel closes (the main loop dropped its ends).
-pub async fn run_fetch_loop(
-    ha: Arc<HomeAssistant>,
+pub async fn run_fetch_loop<S: StateSource>(
+    source: Arc<S>,
     config: Config,
     mut commands: mpsc::UnboundedReceiver<FetchCommand>,
     results: mpsc::Sender<Result<FetchOutcome, String>>,
@@ -410,7 +410,7 @@ pub async fn run_fetch_loop(
             continue;
         }
 
-        let result = fetch_power_data(&ha, &config, last_good.as_ref()).await;
+        let result = fetch_power_data(source.as_ref(), &config, last_good.as_ref()).await;
         match &result {
             Ok(outcome) => {
                 consecutive_failures = 0;
@@ -437,13 +437,13 @@ pub async fn run_fetch_loop(
 /// their last-known-good value when missing or reporting an invalid state
 /// (0.0 only when there is no previous value). Optional sensors resolve to
 /// 0.0/empty and are flagged unavailable, which the UI redacts to "******".
-async fn fetch_power_data(
-    ha: &HomeAssistant,
+async fn fetch_power_data<S: StateSource>(
+    source: &S,
     config: &Config,
     prev: Option<&PowerData>,
 ) -> Result<FetchOutcome, String> {
     let wanted = configured_entity_ids(&config.home_assistant.entities);
-    let states = ha
+    let states = source
         .get_all_states(&wanted)
         .await
         .context("Failed to fetch Home Assistant states")
@@ -787,111 +787,7 @@ fn enforce_entry_cap<T>(items: &mut VecDeque<T>, max: usize) {
 pub(crate) mod test_fixtures {
     use super::*;
 
-    /// (entity key, synthetic state) for all 44 sensors. Values are unique so
-    /// a swapped mapping shows up as a wrong number.
-    pub(crate) const STATES: &[(&str, &str)] = &[
-        ("solar_production", "5200"),
-        ("grid_import", "300"),
-        ("grid_export", "150"),
-        ("load_consumption", "1800"),
-        ("load_current", "7.5"),
-        ("load_power_factor", "0.93"),
-        ("essential_power", "950"),
-        ("battery_power", "2100"),
-        ("battery_voltage", "52.4"),
-        ("battery_soc", "64"),
-        ("battery_temp", "31.5"),
-        ("battery_current", "40.2"),
-        ("inverter_temp", "38.5"),
-        ("inverter_voltage", "230.5"),
-        ("inverter_status", "Normal"),
-        ("inverter_frequency", "50.01"),
-        ("dc_transformer_temp", "33.5"),
-        ("radiator_temp", "36.5"),
-        ("grid_voltage", "229.5"),
-        ("grid_ct_power", "410"),
-        ("grid_power_factor", "0.98"),
-        ("day_battery_charge", "8.25"),
-        ("day_battery_discharge", "6.75"),
-        ("day_grid_import", "1.5"),
-        ("day_grid_export", "2.25"),
-        ("day_load_energy", "12.5"),
-        ("day_pv_energy", "18.75"),
-        ("total_pv_generation", "1234.5"),
-        ("remaining_solar", "3.5"),
-        ("all_time_energy_usage_peak", "45.5"),
-        (
-            "all_time_energy_usage_peak_date",
-            "2026-06-15T11:30:00+07:00",
-        ),
-        ("all_time_load_peak", "9800"),
-        ("all_time_pv_power_peak", "17600"),
-        ("all_time_pv_power_peak_date", "2026-04-02T12:10:00+07:00"),
-        ("all_time_pv_yield_peak", "72.5"),
-        ("all_time_pv_yield_peak_date", "2026-04-02"),
-        ("daily_pv_power_peak", "13200"),
-        ("daily_pv_power_peak_date", "2026-01-14T11:05:00+07:00"),
-        ("night_consume", "4.5"),
-        ("day_consume", "8"),
-        ("load_energy_yesterday", "14.25"),
-        ("load_energy_total", "2345.5"),
-        ("pv_forecast_remain", "6.5"),
-        ("pv_forecast_today", "21.5"),
-    ];
-
-    /// Entity id configured for `key` in `config`.
-    pub(crate) fn id_for(config: &Config, key: &str) -> String {
-        let e = &config.home_assistant.entities;
-        let required = |v: &String| Some(v.clone());
-        let id = match key {
-            "solar_production" => required(&e.solar_production),
-            "grid_import" => required(&e.grid_import),
-            "grid_export" => required(&e.grid_export),
-            "load_consumption" => required(&e.load_consumption),
-            "load_current" => e.load_current.clone(),
-            "load_power_factor" => e.load_power_factor.clone(),
-            "essential_power" => e.essential_power.clone(),
-            "battery_power" => e.battery_power.clone(),
-            "battery_voltage" => e.battery_voltage.clone(),
-            "battery_soc" => e.battery_soc.clone(),
-            "battery_temp" => e.battery_temp.clone(),
-            "battery_current" => e.battery_current.clone(),
-            "inverter_temp" => e.inverter_temp.clone(),
-            "inverter_voltage" => e.inverter_voltage.clone(),
-            "inverter_status" => e.inverter_status.clone(),
-            "inverter_frequency" => e.inverter_frequency.clone(),
-            "dc_transformer_temp" => e.dc_transformer_temp.clone(),
-            "radiator_temp" => e.radiator_temp.clone(),
-            "grid_voltage" => e.grid_voltage.clone(),
-            "grid_ct_power" => e.grid_ct_power.clone(),
-            "grid_power_factor" => e.grid_power_factor.clone(),
-            "day_battery_charge" => e.day_battery_charge.clone(),
-            "day_battery_discharge" => e.day_battery_discharge.clone(),
-            "day_grid_import" => e.day_grid_import.clone(),
-            "day_grid_export" => e.day_grid_export.clone(),
-            "day_load_energy" => e.day_load_energy.clone(),
-            "day_pv_energy" => e.day_pv_energy.clone(),
-            "total_pv_generation" => e.total_pv_generation.clone(),
-            "remaining_solar" => e.remaining_solar.clone(),
-            "all_time_energy_usage_peak" => e.all_time_energy_usage_peak.clone(),
-            "all_time_energy_usage_peak_date" => e.all_time_energy_usage_peak_date.clone(),
-            "all_time_load_peak" => e.all_time_load_peak.clone(),
-            "all_time_pv_power_peak" => e.all_time_pv_power_peak.clone(),
-            "all_time_pv_power_peak_date" => e.all_time_pv_power_peak_date.clone(),
-            "all_time_pv_yield_peak" => e.all_time_pv_yield_peak.clone(),
-            "all_time_pv_yield_peak_date" => e.all_time_pv_yield_peak_date.clone(),
-            "daily_pv_power_peak" => e.daily_pv_power_peak.clone(),
-            "daily_pv_power_peak_date" => e.daily_pv_power_peak_date.clone(),
-            "night_consume" => e.night_consume.clone(),
-            "day_consume" => e.day_consume.clone(),
-            "load_energy_yesterday" => e.load_energy_yesterday.clone(),
-            "load_energy_total" => e.load_energy_total.clone(),
-            "pv_forecast_remain" => e.pv_forecast_remain.clone(),
-            "pv_forecast_today" => e.pv_forecast_today.clone(),
-            other => panic!("unknown fixture key {other}"),
-        };
-        id.unwrap_or_else(|| panic!("example config has no id for {key}"))
-    }
+    pub(crate) use crate::demo::{entity_id_for as id_for, BASE_STATES as STATES};
 
     /// A `/api/states` map for `config`, minus the keys in `skip`.
     pub(crate) fn states(config: &Config, skip: &[&str]) -> HashMap<String, EntityState> {
@@ -915,6 +811,61 @@ pub(crate) mod test_fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fake source: records the (paused) time of every request and fails
+    /// while `fail` is set.
+    struct FakeSource {
+        calls: std::sync::Mutex<Vec<tokio::time::Instant>>,
+        fail: bool,
+    }
+
+    impl StateSource for FakeSource {
+        fn get_all_states(
+            &self,
+            _wanted: &HashSet<String>,
+        ) -> impl std::future::Future<Output = anyhow::Result<HashMap<String, EntityState>>> + Send
+        {
+            self.calls.lock().unwrap().push(tokio::time::Instant::now());
+            let fail = self.fail;
+            async move {
+                if fail {
+                    anyhow::bail!("source down");
+                }
+                Ok(HashMap::new())
+            }
+        }
+    }
+
+    /// Run the loop until `n` results arrive; return request gaps in seconds.
+    async fn request_gaps(fail: bool, n: usize) -> Vec<u64> {
+        let config = crate::config::example_config(); // 5 s interval
+        let source = Arc::new(FakeSource {
+            calls: std::sync::Mutex::new(Vec::new()),
+            fail,
+        });
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (res_tx, mut res_rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_fetch_loop(source.clone(), config, cmd_rx, res_tx));
+        for _ in 0..n {
+            let r = res_rx.recv().await.unwrap();
+            assert_eq!(r.is_err(), fail);
+        }
+        drop(cmd_tx);
+        drop(res_rx);
+        task.await.unwrap();
+        let calls = source.calls.lock().unwrap();
+        calls.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_loop_polls_at_the_configured_interval() {
+        assert_eq!(request_gaps(false, 4).await, [5, 5, 5]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_loop_backs_off_on_failures_up_to_30s() {
+        assert_eq!(request_gaps(true, 5).await, [10, 20, 30, 30]);
+    }
 
     #[test]
     fn snapshot_maps_every_sensor_to_its_field() {
