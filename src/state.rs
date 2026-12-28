@@ -812,6 +812,28 @@ pub(crate) mod test_fixtures {
 mod tests {
     use super::*;
 
+    // M2: a sensor missing from configured_entity_ids is filtered out of
+    // every response and never counted as missing. Every id configured in
+    // the example (which lists every sensor) must be requested.
+    #[test]
+    fn configured_entity_ids_covers_every_configured_sensor() {
+        let config = crate::config::example_config();
+        let raw: toml::Value = toml::from_str(include_str!("../config.toml.example")).unwrap();
+        let example_ids: HashSet<String> = raw["home_assistant"]["entities"]
+            .as_table()
+            .unwrap()
+            .values()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(example_ids.len(), 44);
+        assert_eq!(
+            configured_entity_ids(&config.home_assistant.entities),
+            example_ids
+        );
+        // The demo/test fixture key list must stay complete too.
+        assert_eq!(super::test_fixtures::STATES.len(), 44);
+    }
+
     /// Fake source: records the (paused) time of every request and fails
     /// while `fail` is set.
     struct FakeSource {
