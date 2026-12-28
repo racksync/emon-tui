@@ -1,0 +1,24 @@
+
+
+
+
+
+
+
+
+                    ╭──────────────────────────────────────╮
+                    │          Terminal too small!         │
+                    │                                      │
+                    │          Minimum size: 60x25         │
+                    │          Current size: 80x24         │
+                    │                                      │
+                    │    Resize terminal to continue...    │
+                    ╰──────────────────────────────────────╯
+
+
+
+
+
+
+
+

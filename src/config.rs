@@ -541,6 +541,17 @@ fn create_default_config(path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// Test helper: the shipped example config with a non-placeholder token,
+/// normalized exactly as `load_config_at` would leave it.
+#[cfg(test)]
+pub(crate) fn example_config() -> Config {
+    let mut config: Config =
+        toml::from_str(DEFAULT_CONFIG_TEMPLATE).expect("example config parses");
+    config.home_assistant.token = "test-token".to_string();
+    config.normalize();
+    config
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

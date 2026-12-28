@@ -1680,3 +1680,163 @@ fn render_terminal_too_small(f: &mut Frame, area: Rect, min_width: u16, min_heig
     f.render_widget(Clear, popup_area);
     f.render_widget(paragraph, popup_area);
 }
+
+#[cfg(test)]
+mod golden_tests {
+    //! Text snapshots of whole frames. Colors are not captured (a later
+    //! cell-style check is needed for Z5). Regenerate after an intended UI
+    //! change with `EMON_BLESS=1 cargo test golden` and review the diff.
+    use super::*;
+    use crate::state::test_fixtures::states;
+    use crate::state::{snapshot_from_states, AppState};
+    use chrono::{DateTime, TimeZone, Utc};
+    use ratatui::{backend::TestBackend, Terminal};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    const BATTERY: &[&str] = &[
+        "battery_power",
+        "battery_voltage",
+        "battery_soc",
+        "battery_temp",
+        "battery_current",
+    ];
+
+    fn wall() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, 15, 3, 0, 0).unwrap()
+    }
+
+    /// App with `points` fetches `step` apart, starting at `base`. Returns
+    /// the app and the monotonic "now" (0.7 s after the last fetch).
+    fn app_with(
+        base: Instant,
+        points: u32,
+        step: Duration,
+        skip: &[&str],
+        history_duration: Option<&str>,
+    ) -> (AppState, Instant) {
+        let mut config = crate::config::example_config();
+        if let Some(h) = history_duration {
+            config.home_assistant.history_duration = Some(h.to_string());
+        }
+        let mut app = AppState::new(config, None);
+        let mut prev = None;
+        let mut last = base;
+        for i in 0..points {
+            last = base + step * i;
+            let mut map = states(&app.config, skip);
+            // Gentle synthetic ramp so the chart lines are not all flat.
+            if let Some(s) = map.get_mut(&app.config.home_assistant.entities.solar_production) {
+                s.state = (5200 + 20 * i).to_string();
+            }
+            let out = snapshot_from_states(&map, &app.config, prev.as_ref(), last);
+            app.missing_entities = out.missing;
+            prev = Some(out.data.clone());
+            app.history.push_back(out.data);
+        }
+        if points > 0 {
+            app.last_fetch = Some(last);
+            app.last_update = Some(last);
+        }
+        (app, last + Duration::from_millis(700))
+    }
+
+    fn frame_text(app: &AppState, now: Instant, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render_at(f, app, now, wall())).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..h as usize {
+            let row: String = buf.content[y * w as usize..(y + 1) * w as usize]
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            out.push_str(row.trim_end());
+            out.push('\n');
+        }
+        out
+    }
+
+    fn assert_golden(name: &str, actual: &str) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden")
+            .join(format!("{name}.txt"));
+        if std::env::var_os("EMON_BLESS").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, actual).unwrap();
+            return;
+        }
+        let expected = std::fs::read_to_string(&path)
+            .unwrap_or_else(|_| panic!("missing golden {}; run with EMON_BLESS=1", path.display()));
+        assert!(
+            expected == actual,
+            "golden {name} differs; rerun with EMON_BLESS=1 and review the diff\n{actual}"
+        );
+    }
+
+    fn live() -> (AppState, Instant) {
+        app_with(Instant::now(), 24, Duration::from_secs(5), &[], None)
+    }
+
+    // records Z2: zeros shown before any data has arrived.
+    #[test]
+    fn golden_before_first_fetch() {
+        let (app, now) = app_with(Instant::now(), 0, Duration::from_secs(5), &[], None);
+        assert_golden("before_first_fetch_120x40", &frame_text(&app, now, 120, 40));
+    }
+
+    // records U1 (peak rows printed in W labelled kW) at 160x60, where all
+    // three peak rows are visible; X3 (stats rows clipped) at 120x40.
+    #[test]
+    fn golden_live() {
+        let (app, now) = live();
+        assert_golden("live_120x40", &frame_text(&app, now, 120, 40));
+        assert_golden("live_160x60", &frame_text(&app, now, 160, 60));
+    }
+
+    // records Z1 (SOC gauge 0% while the card redacts) and Z3 (battery
+    // series drawn at 0).
+    #[test]
+    fn golden_battery_unavailable() {
+        let (app, now) = app_with(Instant::now(), 24, Duration::from_secs(5), BATTERY, None);
+        assert_golden(
+            "battery_unavailable_120x40",
+            &frame_text(&app, now, 120, 40),
+        );
+        assert_golden(
+            "battery_unavailable_160x60",
+            &frame_text(&app, now, 160, 60),
+        );
+    }
+
+    // records U7: x-axis labels right after start with a 1m window.
+    #[test]
+    fn golden_short_coverage() {
+        let (app, now) = app_with(Instant::now(), 2, Duration::from_secs(1), &[], Some("1m"));
+        assert_golden("short_coverage_120x40", &frame_text(&app, now, 120, 40));
+    }
+
+    #[test]
+    fn golden_too_small() {
+        let (app, now) = live();
+        assert_golden("too_small_80x24", &frame_text(&app, now, 80, 24));
+    }
+
+    #[test]
+    fn render_never_panics_at_any_size() {
+        let cases = [
+            live(),
+            app_with(Instant::now(), 0, Duration::from_secs(5), &[], None),
+            app_with(Instant::now(), 24, Duration::from_secs(5), BATTERY, None),
+        ];
+        let widths = (1..=220).step_by(23).chain([59, 60, 61, 79, 80, 81]);
+        let heights: Vec<u16> = (1..=80).step_by(9).chain([24, 25, 26]).collect();
+        for w in widths {
+            for &h in &heights {
+                for (app, now) in &cases {
+                    let _ = frame_text(app, *now, w, h);
+                }
+            }
+        }
+    }
+}
