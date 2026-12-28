@@ -561,16 +561,86 @@ fn render_main_gauges(f: &mut Frame, app: &AppState, area: Rect) {
 /// One decimated chart dataset: every `step`-th history entry as
 /// (index, kW) points, indexed by original position so all series and the
 /// x-axis bounds stay aligned.
-fn sampled_kw<F>(history: &VecDeque<PowerData>, step: usize, get: F) -> Vec<(f64, f64)>
+/// Chart points in kW, split into unbroken segments. A segment ends at a
+/// sample with no value or where consecutive samples are more than
+/// `max_gap` seconds apart. Decimated to about `max_points` per series.
+fn chart_segments<X, F>(
+    history: &VecDeque<PowerData>,
+    max_points: usize,
+    max_gap: f64,
+    x_of: X,
+    get: F,
+) -> Vec<Vec<(f64, f64)>>
 where
+    X: Fn(&PowerData) -> f64,
     F: Fn(&PowerData) -> Option<f64>,
 {
-    history
-        .iter()
-        .enumerate()
-        .step_by(step)
-        .filter_map(|(i, d)| get(d).map(|w| (i as f64, w / 1000.0)))
-        .collect()
+    let step = history.len().div_ceil(max_points.max(1)).max(1);
+    let mut segments: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut current: Vec<(f64, f64)> = Vec::new();
+    let mut last_x: Option<f64> = None;
+    for (i, d) in history.iter().enumerate() {
+        let x = x_of(d);
+        let gap = last_x.is_some_and(|lx| x - lx > max_gap);
+        last_x = Some(x);
+        match get(d).filter(|w| w.is_finite()) {
+            Some(w) if !gap => {
+                if i % step == 0 || i + 1 == history.len() {
+                    current.push((x, w / 1000.0));
+                }
+            }
+            Some(w) => {
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+                current.push((x, w / 1000.0));
+            }
+            None => {
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+/// Y bounds and labels covering `lo..=hi` kW with at most `max_labels`
+/// evenly spaced labels on a 1/2/5 x 10^k step (U6).
+fn y_axis(lo: f64, hi: f64, max_labels: usize) -> (f64, f64, Vec<String>) {
+    let (lo, hi) = if lo.is_finite() && hi.is_finite() {
+        (lo.min(0.0), hi.max(1.0))
+    } else {
+        (0.0, 1.0)
+    };
+    let range = hi - lo;
+    let max_intervals = max_labels.saturating_sub(1).max(1) as f64;
+    let raw = range / max_intervals;
+    let mag = 10f64.powf(raw.log10().floor());
+    let step = [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|m| m * mag)
+        .find(|st| range / st <= max_intervals + 1e-9)
+        .unwrap_or(10.0 * mag);
+    let min_y = (lo / step).floor() * step;
+    let max_y = (hi / step).ceil() * step;
+    let decimals = if step >= 1.0 {
+        0
+    } else {
+        (-step.log10().floor()) as usize
+    };
+    let count = ((max_y - min_y) / step).round() as usize;
+    let labels = (0..=count)
+        .map(|i| {
+            let v = min_y + step * i as f64;
+            let v = if v.abs() < step * 1e-6 { 0.0 } else { v };
+            format!("{:.*}", decimals, v)
+        })
+        .collect();
+    (min_y, max_y, labels)
 }
 
 /// Battery power for the chart, or `None` while the sensor is unavailable so
@@ -589,66 +659,11 @@ fn render_charts(f: &mut Frame, app: &AppState, area: Rect) {
         ])
         .split(area);
 
-    // Decimate to at most ~2x the drawable width in points per dataset: the
-    // Braille canvas cannot resolve more, and iterating (or cloning) tens of
-    // thousands of points per 100ms frame is pure waste.
-    let n = app.history.len();
-    let max_points = (chunks[0].width as usize).saturating_mul(2).max(2);
-    let step = n.div_ceil(max_points).max(1);
-
-    // Only fresh readings are plotted; held/expired samples leave a gap.
-    let solar_data = sampled_kw(&app.history, step, |d| {
-        d.holds.solar.is_live().then_some(d.solar)
-    });
-    let load_data = sampled_kw(&app.history, step, |d| {
-        d.holds.load.is_live().then_some(d.load)
-    });
-    let battery_data = sampled_kw(&app.history, step, chart_battery_w);
-
-    // Min over the full (undecimated) battery series so a discharge spike
-    // between samples cannot fall below the axis.
-    let min_value = app
-        .history
-        .iter()
-        .filter_map(chart_battery_w)
-        .map(|w| w / 1000.0)
-        .fold(0.0_f64, f64::min);
-
-    // Same configured scale as the gauges, in kW.
-    let max_power_kw = app.config.home_assistant.max_solar_watts() / 1000.0;
-
-    // Round max_power up to nearest 2kW step
-    let max_y = ((max_power_kw / 2.0).ceil() * 2.0).max(2.0);
-
-    // Round min_value down to nearest 2kW step (for negative values), floored
-    // at -max_y: an absurd reading (e.g. -1e18) would otherwise blow up the
-    // axis bounds and make the 2kW label loop below effectively infinite.
-    let min_y = if min_value < 0.0 {
-        ((min_value / 2.0).floor() * 2.0).max(-max_y)
-    } else {
-        0.0
-    };
-
-    // Generate Y-axis labels with 2kW steps
-    let mut y_labels: Vec<Span> = Vec::new();
-    let mut current = min_y;
-    while current <= max_y {
-        y_labels.push(Span::raw(format!("{:.0}", current)));
-        current += 2.0;
-    }
-
-    // Datasets are indexed by entry count (i as f64), so the x-axis must be
-    // bounded by the number of points, not the configured window in seconds.
-    // The buffer is a wall-clock-pruned VecDeque, so entry count no longer
-    // equals history_seconds.
-    let x_max = n.saturating_sub(1).max(1) as f64;
-
-    // The time labels describe the wall-clock span the buffer actually
-    // covers, not the configured window: a freshly started app stretches 10s
-    // of data across the full width, and labeling that "120s" would be a
-    // lie. Within one fetch tick of full coverage the labels match the
-    // configured window exactly, so steady state looks as before.
+    // The x axis is time: seconds before the newest sample, mapped so the
+    // newest sample sits at the right edge (R13). Labels describe the span
+    // the buffer actually covers, so a fresh start is not labelled "120s".
     let window_secs = app.config.home_assistant.get_history_seconds() as f64;
+    let interval_secs = app.config.home_assistant.fetch_interval_ms() as f64 / 1000.0;
     let covered_secs = match (app.history.front(), app.history.back()) {
         (Some(first), Some(last)) => last
             .timestamp
@@ -657,54 +672,91 @@ fn render_charts(f: &mut Frame, app: &AppState, area: Rect) {
             .max(1.0),
         _ => 1.0,
     };
-    let interval_secs = app.config.home_assistant.fetch_interval_ms() as f64 / 1000.0;
-    let coverage = if covered_secs + interval_secs >= window_secs {
-        1.0
+    let span = if covered_secs + interval_secs >= window_secs {
+        window_secs.max(1.0)
     } else {
-        (covered_secs / window_secs.max(1.0)).clamp(0.0, 1.0)
+        covered_secs.min(window_secs.max(1.0))
     };
+    let newest = app.history.back().map(|d| d.timestamp);
+    let x_of = |d: &PowerData| -> f64 {
+        let age = newest
+            .map(|n| n.saturating_duration_since(d.timestamp).as_secs_f64())
+            .unwrap_or(0.0);
+        span - age
+    };
+    // A pause, backoff or outage longer than this breaks the line.
+    let max_gap = (interval_secs * 2.5).max(2.0);
+    let max_points = (chunks[0].width as usize).saturating_mul(2).max(2);
+
+    // Only fresh readings are plotted; held/expired samples leave a gap.
+    let solar_segments = chart_segments(&app.history, max_points, max_gap, x_of, |d| {
+        d.holds.solar.is_live().then_some(d.solar)
+    });
+    let load_segments = chart_segments(&app.history, max_points, max_gap, x_of, |d| {
+        d.holds.load.is_live().then_some(d.load)
+    });
+    let battery_segments = chart_segments(&app.history, max_points, max_gap, x_of, chart_battery_w);
+
+    // Y range: the configured scale, widened if a reading exceeds it, with a
+    // "nice" step so labels are evenly spaced and few (U6).
+    let observed = app
+        .history
+        .iter()
+        .flat_map(|d| [Some(d.solar), Some(d.load), chart_battery_w(d)])
+        .flatten()
+        .filter(|w| w.is_finite())
+        .map(|w| w / 1000.0);
+    let (lo, hi) = observed.fold((0.0_f64, 0.0_f64), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    let scale_kw = app.config.home_assistant.max_solar_watts() / 1000.0;
+    let hi = hi.max(scale_kw);
+    let lo = lo.max(-hi);
+    let rows = chunks[0].height.saturating_sub(3) as usize;
+    let (min_y, max_y, y_labels) = y_axis(lo, hi, (rows / 2).clamp(2, 8));
+    let x_max = span;
 
     let history_display = app.get_history_duration_display();
-    let (time_label, time_labels) = time_axis(window_secs * coverage);
+    let (time_label, time_labels) = time_axis(span);
     let title = format!(" POWER HISTORY ({}) ", history_display);
 
-    let chart = Chart::new(vec![
-        Dataset::default()
-            .marker(ratatui::symbols::Marker::Braille) // Use Braille for better line rendering
-            .graph_type(ratatui::widgets::GraphType::Line)
-            .style(Style::default().fg(theme::GOLD))
-            .data(&solar_data),
-        Dataset::default()
-            .marker(ratatui::symbols::Marker::Braille)
-            .graph_type(ratatui::widgets::GraphType::Line)
-            .style(Style::default().fg(theme::BLUE))
-            .data(&load_data),
-        Dataset::default()
-            .marker(ratatui::symbols::Marker::Braille)
-            .graph_type(ratatui::widgets::GraphType::Line)
-            .style(Style::default().fg(theme::GREEN))
-            .data(&battery_data),
-    ])
-    .block(card(
-        &title,
-        Color::Rgb(255, 180, 100),
-        Color::Rgb(200, 120, 50),
-    ))
-    .x_axis(
-        Axis::default()
-            .title(time_label)
-            .style(theme::dim())
-            .bounds([0.0, x_max])
-            .labels(time_labels.into_iter().map(Span::raw).collect::<Vec<_>>()),
-    )
-    .y_axis(
-        Axis::default()
-            .title("Power (kW)")
-            .style(theme::dim())
-            .bounds([min_y, max_y])
-            .labels(y_labels),
-    )
-    .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
+    // One dataset per unbroken segment, so gaps stay gaps.
+    let datasets: Vec<Dataset> = [
+        (&solar_segments, theme::GOLD),
+        (&load_segments, theme::BLUE),
+        (&battery_segments, theme::GREEN),
+    ]
+    .into_iter()
+    .flat_map(|(segments, color)| {
+        segments.iter().map(move |points| {
+            Dataset::default()
+                .marker(ratatui::symbols::Marker::Braille)
+                .graph_type(ratatui::widgets::GraphType::Line)
+                .style(Style::default().fg(color))
+                .data(points)
+        })
+    })
+    .collect();
+
+    let chart = Chart::new(datasets)
+        .block(card(
+            &title,
+            Color::Rgb(255, 180, 100),
+            Color::Rgb(200, 120, 50),
+        ))
+        .x_axis(
+            Axis::default()
+                .title(time_label)
+                .style(theme::dim())
+                .bounds([0.0, x_max])
+                .labels(time_labels.into_iter().map(Span::raw).collect::<Vec<_>>()),
+        )
+        .y_axis(
+            Axis::default()
+                .title("Power (kW)")
+                .style(theme::dim())
+                .bounds([min_y, max_y])
+                .labels(y_labels.into_iter().map(Span::raw).collect::<Vec<_>>()),
+        )
+        .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
 
     f.render_widget(chart, chunks[0]);
 
@@ -790,10 +842,14 @@ fn render_realtime_power(f: &mut Frame, app: &AppState, area: Rect) {
     let battery_power = latest.map(|d| d.battery_power).unwrap_or(0.0);
     let battery_voltage = latest.map(|d| d.battery_voltage).unwrap_or(0.0);
 
-    let solar_trend = get_power_trend(&app.history, |d| d.solar);
-    let load_trend = get_power_trend(&app.history, |d| d.load);
-    let grid_import_trend = get_power_trend(&app.history, |d| d.grid_import);
-    let grid_export_trend = get_power_trend(&app.history, |d| d.grid_export);
+    let live = |v: f64, h: Hold| h.is_live().then_some(v);
+    let solar_trend = get_power_trend(&app.history, |d| live(d.solar, d.holds.solar));
+    let load_trend = get_power_trend(&app.history, |d| live(d.load, d.holds.load));
+    let grid_import_trend =
+        get_power_trend(&app.history, |d| live(d.grid_import, d.holds.grid_import));
+    let grid_export_trend =
+        get_power_trend(&app.history, |d| live(d.grid_export, d.holds.grid_export));
+    let battery_trend = get_power_trend(&app.history, chart_battery_w);
 
     // Check if battery is floating
     let is_floating = is_battery_floating(app, battery_voltage, battery_power);
@@ -816,7 +872,7 @@ fn render_realtime_power(f: &mut Frame, app: &AppState, area: Rect) {
             kv_trend_row("  Load Consumption", &load_val_str, load_trend),
             kv_trend_row("  Grid Import", &grid_import_str, grid_import_trend),
             kv_trend_row("  Grid Export", &grid_export_str, grid_export_trend),
-            kv_trend_row("  Battery Power", &battery_power_str, "→"),
+            kv_trend_row("  Battery Power", &battery_power_str, battery_trend),
         ],
         &[
             Constraint::Percentage(40),
@@ -1519,20 +1575,25 @@ fn is_battery_floating(app: &AppState, battery_voltage: f64, battery_power: f64)
         && battery_power.abs() < 50.0
 }
 
+/// Direction of the last change. `get_value` returns None for samples with
+/// no real reading. A change counts only beyond a dead band of 50 W or 5 %
+/// of the larger magnitude, so a steady -2 W or 0 -> 1 W reads Stable (U4).
 fn get_power_trend<F>(history: &VecDeque<PowerData>, get_value: F) -> &'static str
 where
-    F: Fn(&PowerData) -> f64,
+    F: Fn(&PowerData) -> Option<f64>,
 {
-    if history.len() < 2 {
+    let mut recent = history.iter().rev().take(2).map(&get_value);
+    let (Some(Some(current)), Some(Some(previous))) = (recent.next(), recent.next()) else {
         return "—";
-    }
+    };
+    trend_label(previous, current)
+}
 
-    let current = get_value(&history[history.len() - 1]);
-    let previous = get_value(&history[history.len() - 2]);
-
-    if current > previous * 1.05 {
+fn trend_label(previous: f64, current: f64) -> &'static str {
+    let band = (0.05 * previous.abs().max(current.abs())).max(50.0);
+    if current - previous > band {
         "↑ Rising"
-    } else if current < previous * 0.95 {
+    } else if previous - current > band {
         "↓ Falling"
     } else {
         "→ Stable"
@@ -1915,6 +1976,46 @@ mod time_axis_tests {
 }
 
 #[cfg(test)]
+mod chart_tests {
+    use super::{trend_label, y_axis};
+
+    #[test]
+    fn trend_has_a_dead_band() {
+        assert_eq!(trend_label(-2.0, -2.0), "→ Stable");
+        assert_eq!(trend_label(0.0, 1.0), "→ Stable");
+        assert_eq!(trend_label(1000.0, 1040.0), "→ Stable");
+        assert_eq!(trend_label(1000.0, 1100.0), "↑ Rising");
+        assert_eq!(trend_label(-1000.0, -1200.0), "↓ Falling");
+    }
+
+    #[test]
+    fn y_axis_uses_few_even_labels() {
+        assert_eq!(
+            y_axis(0.0, 18.0, 8),
+            (
+                0.0,
+                20.0,
+                vec!["0", "5", "10", "15", "20"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            )
+        );
+        let (lo, hi, labels) = y_axis(-4.3, 18.0, 8);
+        assert_eq!((lo, hi), (-5.0, 20.0));
+        assert_eq!(labels.len(), 6);
+        let (_, hi, labels) = y_axis(0.0, 100.0, 8);
+        assert_eq!(hi, 100.0);
+        assert!(labels.len() <= 8, "{labels:?}");
+        let (_, hi, labels) = y_axis(0.0, 1.5, 6);
+        assert_eq!(hi, 1.5);
+        assert_eq!(labels.first().unwrap(), "0.0");
+        let (_, _, labels) = y_axis(f64::NAN, f64::INFINITY, 4);
+        assert!(!labels.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod golden_tests {
     //! Text snapshots of whole frames. Colors are not captured (a later
     //! cell-style check is needed for Z5). Regenerate after an intended UI
@@ -2073,6 +2174,28 @@ mod golden_tests {
             }
         }
         out
+    }
+
+    // R13: an outage longer than the gap limit splits the line; samples
+    // with no value split it too.
+    #[test]
+    fn chart_segments_break_at_gaps() {
+        let (mut app, _) = app_with(Instant::now(), 4, Duration::from_secs(5), &[], None);
+        // Shift the last two samples 60 s later: an outage.
+        for d in app.history.iter_mut().skip(2) {
+            d.timestamp += Duration::from_secs(60);
+        }
+        let newest = app.history.back().unwrap().timestamp;
+        let x_of = |d: &PowerData| -> f64 {
+            120.0 - newest.saturating_duration_since(d.timestamp).as_secs_f64()
+        };
+        let segs = chart_segments(&app.history, 100, 12.5, x_of, |d| Some(d.solar));
+        assert_eq!(segs.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2]);
+        let segs = chart_segments(&app.history, 100, 1e9, x_of, |d| {
+            (d.solar < 5230.0).then_some(d.solar)
+        });
+        assert_eq!(segs.iter().map(Vec::len).collect::<Vec<_>>(), [2]);
+        assert_eq!(segs[0].last().unwrap().0, x_of(&app.history[1]));
     }
 
     // Z5: a redacted reading never gets a warning color from its fake 0.
