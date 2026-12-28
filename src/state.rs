@@ -916,6 +916,9 @@ fn configured_entity_ids(entities: &Entities) -> HashSet<String> {
         .into_iter()
         .cloned()
         .chain(optional.into_iter().filter_map(|e| e.clone()))
+        // An optional id set to "" means not configured, not a sensor that
+        // is permanently missing (C2).
+        .filter(|id| !id.trim().is_empty())
         .collect()
 }
 

@@ -99,10 +99,24 @@ async fn main() -> Result<()> {
     let config = if args.demo {
         config::demo_config()
     } else {
-        let config = config::load_config_at(args.config.as_deref())?;
+        let config = match config::load_config_at(args.config.as_deref())? {
+            config::Loaded::Config(config) => *config,
+            config::Loaded::CreatedDefault(path) => {
+                // First run: not an error (C4).
+                println!(
+                    "Created {}.\nSet home_assistant.url and token, map your sensor entity ids, then run emon again.\nOr try `emon --demo` first.",
+                    path.display()
+                );
+                return Ok(());
+            }
+        };
         // Validate config before touching the terminal so failures print to
         // stderr and exit non-zero without corrupting the user's terminal.
-        config.validate()?;
+        // The error names the actual file, including a -c path (C5).
+        let path = config::config_path(args.config.as_deref())?;
+        config
+            .validate()
+            .map_err(|e| anyhow::anyhow!("{e} (in {})", path.display()))?;
         config
     };
     let config_path = args.config.clone();

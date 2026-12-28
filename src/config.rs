@@ -68,24 +68,32 @@ impl Config {
         let url = ha.url.trim();
         if url.is_empty() {
             anyhow::bail!(
-                "config error: home_assistant.url is empty - set your Home Assistant URL (e.g. http://homeassistant.local:8123) in ~/.emon/config.toml"
+                "config error: home_assistant.url is empty - set your Home Assistant URL (e.g. http://homeassistant.local:8123)"
             );
         }
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            anyhow::bail!(
-                "config error: home_assistant.url '{}' is not a valid URL - it must start with http:// or https:// (~/.emon/config.toml)",
-                url
-            );
+        check_url(url)?;
+
+        for (key, id) in [
+            ("solar_production", &ha.entities.solar_production),
+            ("grid_import", &ha.entities.grid_import),
+            ("grid_export", &ha.entities.grid_export),
+            ("load_consumption", &ha.entities.load_consumption),
+        ] {
+            if id.trim().is_empty() {
+                anyhow::bail!(
+                    "config error: home_assistant.entities.{key} is empty - it is required; set the entity id of that sensor"
+                );
+            }
         }
 
         if ha.token.trim().is_empty() {
             anyhow::bail!(
-                "config error: home_assistant.token is empty - set a long-lived access token in ~/.emon/config.toml"
+                "config error: home_assistant.token is empty - set a long-lived access token"
             );
         }
         if ha.token.trim() == PLACEHOLDER_TOKEN {
             anyhow::bail!(
-                "config error: home_assistant.token is still the default placeholder - edit ~/.emon/config.toml with a real long-lived access token (create one in Home Assistant under Profile > Security)"
+                "config error: home_assistant.token is still the default placeholder - set a real long-lived access token (create one in Home Assistant under Profile > Security)"
             );
         }
 
@@ -93,19 +101,19 @@ impl Config {
             if !duration_str.trim().is_empty() {
                 match parse_duration(duration_str) {
                     None => anyhow::bail!(
-                        "config error: home_assistant.history_duration '{}' is invalid - use a value like \"180s\", \"3m\", or \"1h\" in ~/.emon/config.toml",
+                        "config error: home_assistant.history_duration '{}' is invalid - use a value like \"180s\", \"3m\", or \"1h\"",
                         duration_str
                     ),
                     // A zero-length window would empty the history buffer on
                     // every tick, leaving the chart permanently blank.
                     Some(0) => anyhow::bail!(
-                        "config error: home_assistant.history_duration '{}' is zero - use a positive duration like \"180s\", \"3m\", or \"1h\" in ~/.emon/config.toml",
+                        "config error: home_assistant.history_duration '{}' is zero - use a positive duration like \"180s\", \"3m\", or \"1h\"",
                         duration_str
                     ),
                     // Beyond 48h the ring buffer capacity explodes into an
                     // allocation abort that skips terminal restoration.
                     Some(seconds) if seconds > MAX_HISTORY_SECONDS => anyhow::bail!(
-                        "config error: home_assistant.history_duration '{}' exceeds the 48 hour maximum - use \"48h\" or less in ~/.emon/config.toml",
+                        "config error: home_assistant.history_duration '{}' exceeds the 48 hour maximum - use \"48h\" or less",
                         duration_str
                     ),
                     Some(_) => {}
@@ -116,12 +124,12 @@ impl Config {
         if let Some(seconds) = ha.history_seconds {
             if seconds == 0 {
                 anyhow::bail!(
-                    "config error: home_assistant.history_seconds is zero - use a positive value, or switch to history_duration (e.g. \"3m\") in ~/.emon/config.toml"
+                    "config error: home_assistant.history_seconds is zero - use a positive value, or switch to history_duration (e.g. \"3m\")"
                 );
             }
             if seconds > MAX_HISTORY_SECONDS {
                 anyhow::bail!(
-                    "config error: home_assistant.history_seconds {} exceeds the 48 hour maximum ({} seconds) - use a smaller value, or switch to history_duration (e.g. \"48h\") in ~/.emon/config.toml",
+                    "config error: home_assistant.history_seconds {} exceeds the 48 hour maximum ({} seconds) - use a smaller value, or switch to history_duration (e.g. \"48h\")",
                     seconds,
                     MAX_HISTORY_SECONDS
                 );
@@ -131,7 +139,7 @@ impl Config {
         if let Some(interval) = ha.fetch_interval_seconds {
             if interval > MAX_FETCH_INTERVAL_SECONDS {
                 anyhow::bail!(
-                    "config error: home_assistant.fetch_interval_seconds {} exceeds the 24 hour maximum ({} seconds) in ~/.emon/config.toml",
+                    "config error: home_assistant.fetch_interval_seconds {} exceeds the 24 hour maximum ({} seconds)",
                     interval,
                     MAX_FETCH_INTERVAL_SECONDS
                 );
@@ -141,13 +149,13 @@ impl Config {
         if let Some(watts) = ha.max_solar_power {
             if !watts.is_finite() || watts <= 0.0 {
                 anyhow::bail!(
-                    "config error: home_assistant.max_solar_power {} must be a finite positive number of Watts (~/.emon/config.toml)",
+                    "config error: home_assistant.max_solar_power {} must be a finite positive number of Watts",
                     watts
                 );
             }
             if watts > MAX_SOLAR_POWER_WATTS {
                 anyhow::bail!(
-                    "config error: home_assistant.max_solar_power {} exceeds the 1 MW ({} W) maximum - the value is in Watts (~/.emon/config.toml)",
+                    "config error: home_assistant.max_solar_power {} exceeds the 1 MW ({} W) maximum - the value is in Watts",
                     watts,
                     MAX_SOLAR_POWER_WATTS
                 );
@@ -157,7 +165,7 @@ impl Config {
         if let Some(kwh) = ha.max_daily_energy {
             if !kwh.is_finite() || kwh <= 0.0 {
                 anyhow::bail!(
-                    "config error: home_assistant.max_daily_energy {} must be a finite positive number of kWh (~/.emon/config.toml)",
+                    "config error: home_assistant.max_daily_energy {} must be a finite positive number of kWh",
                     kwh
                 );
             }
@@ -166,7 +174,7 @@ impl Config {
         if let Some(kwh) = ha.battery_capacity_kwh {
             if !kwh.is_finite() || kwh <= 0.0 {
                 anyhow::bail!(
-                    "config error: home_assistant.battery_capacity_kwh {} must be a finite positive number of kWh (~/.emon/config.toml)",
+                    "config error: home_assistant.battery_capacity_kwh {} must be a finite positive number of kWh",
                     kwh
                 );
             }
@@ -175,7 +183,7 @@ impl Config {
         if let Some(volts) = ha.battery_float_voltage {
             if !volts.is_finite() || volts <= 0.0 {
                 anyhow::bail!(
-                    "config error: home_assistant.battery_float_voltage {} must be a finite positive number of Volts (~/.emon/config.toml)",
+                    "config error: home_assistant.battery_float_voltage {} must be a finite positive number of Volts",
                     volts
                 );
             }
@@ -185,7 +193,7 @@ impl Config {
             let tz = tz.trim();
             if !tz.is_empty() && tz.parse::<chrono_tz::Tz>().is_err() {
                 anyhow::bail!(
-                    "config error: home_assistant.timezone '{}' is not a valid IANA timezone (e.g. \"Asia/Bangkok\") (~/.emon/config.toml)",
+                    "config error: home_assistant.timezone '{}' is not a valid IANA timezone (e.g. \"Asia/Bangkok\")",
                     tz
                 );
             }
@@ -422,19 +430,92 @@ fn get_config_path() -> Result<PathBuf> {
     Ok(config_dir.join("config.toml"))
 }
 
-pub fn load_config_at(custom_path: Option<&Path>) -> Result<Config> {
-    let path = match custom_path {
-        Some(p) => p.to_path_buf(),
-        None => get_config_path()?,
+/// Check `home_assistant.url`: http(s) with a host, no user:password (it
+/// would be shown in the header), no query or fragment (C3).
+fn check_url(url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| {
+        anyhow::anyhow!(
+            "config error: home_assistant.url '{url}' is not a valid URL ({e}) - use e.g. http://homeassistant.local:8123"
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!(
+            "config error: home_assistant.url '{url}' must start with http:// or https://"
+        );
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        anyhow::bail!("config error: home_assistant.url '{url}' has no host");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!(
+            "config error: home_assistant.url must not contain a user name or password - authentication uses the token"
+        );
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        anyhow::bail!("config error: home_assistant.url '{url}' must not have a query (?...) or fragment (#...)");
+    }
+    Ok(())
+}
+
+/// Keys in `[home_assistant]` and `[home_assistant.entities]` that are not
+/// in the example config (plus the deprecated `history_seconds`). A typo
+/// would otherwise be ignored and silently fall back to a default (C1).
+pub(crate) fn unknown_keys(content: &str) -> Result<Vec<String>> {
+    let known: toml::Value = toml::from_str(DEFAULT_CONFIG_TEMPLATE)?;
+    let given: toml::Value = toml::from_str(content)?;
+    let table = |v: &toml::Value, path: &[&str]| -> Option<toml::map::Map<String, toml::Value>> {
+        let mut cur = v;
+        for p in path {
+            cur = cur.get(p)?;
+        }
+        cur.as_table().cloned()
     };
+    let mut unknown = Vec::new();
+    for (path, extra) in [
+        (vec!["home_assistant"], vec!["history_seconds", "entities"]),
+        (vec!["home_assistant", "entities"], vec![]),
+    ] {
+        let known_keys = table(&known, &path).unwrap_or_default();
+        for key in table(&given, &path).unwrap_or_default().keys() {
+            if !known_keys.contains_key(key) && !extra.contains(&key.as_str()) {
+                unknown.push(format!("{}.{key}", path.join(".")));
+            }
+        }
+    }
+    if let Some(top) = given.as_table() {
+        unknown.extend(top.keys().filter(|k| *k != "home_assistant").cloned());
+    }
+    Ok(unknown)
+}
+
+/// Result of loading the config.
+pub enum Loaded {
+    Config(Box<Config>),
+    /// No config existed at the default path; a template was written there.
+    CreatedDefault(PathBuf),
+}
+
+/// Path the config is read from.
+pub fn config_path(custom_path: Option<&Path>) -> Result<PathBuf> {
+    match custom_path {
+        Some(p) => Ok(p.to_path_buf()),
+        None => get_config_path(),
+    }
+}
+
+pub fn load_config_at(custom_path: Option<&Path>) -> Result<Loaded> {
+    let path = config_path(custom_path)?;
     let path_str = path.display().to_string();
 
     if !path.exists() {
+        // A mistyped -c path must not leave a stray config behind (C4).
+        if custom_path.is_some() {
+            anyhow::bail!(
+                "config file not found: {path_str} (check the -c path, or run emon without -c to create ~/.emon/config.toml)"
+            );
+        }
         create_default_config(&path)?;
-        anyhow::bail!(
-            "Created default config at {}. Please edit it with your Home Assistant details.",
-            path_str
-        );
+        return Ok(Loaded::CreatedDefault(path));
     }
 
     // Best-effort: tighten a pre-existing config to owner-only if it is
@@ -455,9 +536,16 @@ pub fn load_config_at(custom_path: Option<&Path>) -> Result<Config> {
 
     let mut config: Config = toml::from_str(&content)
         .with_context(|| format!("Failed to parse config file from {}", path_str))?;
+    let unknown = unknown_keys(&content)?;
+    if !unknown.is_empty() {
+        anyhow::bail!(
+            "config error in {path_str}: unknown key(s): {} - check the spelling against config.toml.example",
+            unknown.join(", ")
+        );
+    }
     config.normalize();
 
-    Ok(config)
+    Ok(Loaded::Config(Box::new(config)))
 }
 
 fn create_default_config(path: &PathBuf) -> Result<()> {
@@ -623,6 +711,63 @@ load_consumption = "sensor.load"
         assert!(config.validate().is_err());
         config.home_assistant.token = "secret".to_string();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_checks_url_properly() {
+        for bad in [
+            "http://",
+            "ftp://ha.local",
+            "http://user:pw@ha.local:8123",
+            "http://ha.local:8123/?x=1",
+            "ha.local:8123",
+        ] {
+            let mut c = test_config("");
+            c.home_assistant.url = bad.to_string();
+            assert!(c.validate().is_err(), "{bad} should be rejected");
+        }
+        for good in [
+            "http://ha.local:8123",
+            "https://ha.example.org/",
+            "http://10.0.0.2:8123/ha",
+        ] {
+            let mut c = test_config("");
+            c.home_assistant.url = good.to_string();
+            assert!(c.validate().is_ok(), "{good} should be accepted");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_empty_required_entity() {
+        let mut c = test_config("");
+        c.home_assistant.entities.grid_export = "  ".to_string();
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("grid_export"), "{err}");
+    }
+
+    #[test]
+    fn unknown_keys_are_reported() {
+        let mut text = DEFAULT_CONFIG_TEMPLATE.to_string();
+        assert!(unknown_keys(&text).unwrap().is_empty());
+        text = text.replace("fetch_interval_seconds", "fetch_interval_secs");
+        text = text.replace("battery_soc =", "battery_socc =");
+        let found = unknown_keys(&text).unwrap();
+        assert_eq!(
+            found,
+            [
+                "home_assistant.fetch_interval_secs",
+                "home_assistant.entities.battery_socc"
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_custom_path_is_an_error_and_creates_nothing() {
+        let path =
+            std::env::temp_dir().join(format!("emon-test-missing-{}.toml", std::process::id()));
+        let _ = fs::remove_file(&path);
+        assert!(load_config_at(Some(&path)).is_err());
+        assert!(!path.exists());
     }
 
     #[test]
