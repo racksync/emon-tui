@@ -462,8 +462,9 @@ pub async fn run_fetch_loop<S: StateSource>(
     // Last successful snapshot, fed back into the next fetch so required
     // sensors can hold their last-known-good value while missing/invalid.
     let mut last_good: Option<PowerData> = None;
-    // Zero delay = fetch immediately at task start.
-    let mut next_delay = Duration::ZERO;
+    // Absolute deadline of the next timed fetch. Commands never push it back
+    // (R7); the first fetch is immediate.
+    let mut next_at = tokio::time::Instant::now();
     // After an auth failure only a manual refresh retries: a wrong token
     // will not fix itself, and hammering HA with it fills its login log (R5).
     let mut auth_blocked = false;
@@ -473,17 +474,9 @@ pub async fn run_fetch_loop<S: StateSource>(
             cmd = commands.recv() => match cmd {
                 // Command channel closed: the main loop exited.
                 None => return,
-                Some(FetchCommand::Refresh) => true,
-                Some(FetchCommand::ClockJump) => {
-                    last_good = None;
-                    true
-                }
-                Some(FetchCommand::SetPaused(p)) => {
-                    paused = p;
-                    false
-                }
+                Some(cmd) => apply_command(cmd, &mut paused, &mut last_good, &mut next_at),
             },
-            _ = tokio::time::sleep(next_delay), if !paused && !auth_blocked => true,
+            _ = tokio::time::sleep_until(next_at), if !paused && !auth_blocked => true,
         };
         if !fetch_now {
             continue;
@@ -501,13 +494,47 @@ pub async fn run_fetch_loop<S: StateSource>(
                 auth_blocked = failure.kind == FailureKind::Auth;
             }
         }
+        next_at = tokio::time::Instant::now() + backoff_delay(interval, consecutive_failures);
+
+        // Commands that queued up during the fetch: refreshes are answered
+        // by the fetch that just finished (R6); pause/clock-jump still apply.
+        while let Ok(cmd) = commands.try_recv() {
+            if !matches!(cmd, FetchCommand::Refresh) {
+                apply_command(cmd, &mut paused, &mut last_good, &mut next_at);
+            }
+        }
 
         // Result channel closed: the main loop exited.
         if results.send(result).await.is_err() {
             return;
         }
+    }
+}
 
-        next_delay = backoff_delay(interval, consecutive_failures);
+/// Apply one command to the loop state. Returns true when it asks for an
+/// immediate fetch.
+fn apply_command(
+    cmd: FetchCommand,
+    paused: &mut bool,
+    last_good: &mut Option<PowerData>,
+    next_at: &mut tokio::time::Instant,
+) -> bool {
+    match cmd {
+        FetchCommand::Refresh => true,
+        FetchCommand::ClockJump => {
+            *last_good = None;
+            *next_at = tokio::time::Instant::now();
+            true
+        }
+        FetchCommand::SetPaused(p) => {
+            let resumed = *paused && !p;
+            *paused = p;
+            // Resume fetches right away instead of after a full interval (R7).
+            if resumed {
+                *next_at = tokio::time::Instant::now();
+            }
+            false
+        }
     }
 }
 
@@ -748,7 +775,10 @@ fn backoff_delay(interval: Duration, consecutive_failures: u32) -> Duration {
     let factor = 1u64
         .checked_shl(consecutive_failures.min(63))
         .unwrap_or(u64::MAX);
-    Duration::from_millis(interval_ms.saturating_mul(factor)).min(MAX_BACKOFF)
+    // Never retry faster than the healthy cadence (R10).
+    Duration::from_millis(interval_ms.saturating_mul(factor))
+        .min(MAX_BACKOFF)
+        .max(interval)
 }
 
 /// Decide whether the wall clock and the monotonic clock diverged enough
@@ -1133,6 +1163,81 @@ mod tests {
             2,
             "manual refresh retries"
         );
+        drop(cmd_tx);
+        drop(res_rx);
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn backoff_never_shorter_than_the_interval() {
+        assert_eq!(
+            backoff_delay(Duration::from_secs(60), 1),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            backoff_delay(Duration::from_secs(60), 9),
+            Duration::from_secs(60)
+        );
+    }
+
+    fn ok_source() -> Arc<FakeSource> {
+        Arc::new(FakeSource {
+            calls: std::sync::Mutex::new(Vec::new()),
+            fail: false,
+            status: None,
+        })
+    }
+
+    // R6: a burst of refreshes costs one extra fetch, not one each.
+    #[tokio::test(start_paused = true)]
+    async fn refresh_burst_is_coalesced() {
+        let source = ok_source();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (res_tx, mut res_rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_fetch_loop(
+            source.clone(),
+            crate::config::example_config(),
+            cmd_rx,
+            res_tx,
+        ));
+        res_rx.recv().await.unwrap().unwrap(); // initial fetch
+        for _ in 0..10 {
+            cmd_tx.send(FetchCommand::Refresh).unwrap();
+        }
+        res_rx.recv().await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(source.calls.lock().unwrap().len(), 2);
+        drop(cmd_tx);
+        drop(res_rx);
+        task.await.unwrap();
+    }
+
+    // R7: resuming fetches at once; pausing does not move the timer.
+    #[tokio::test(start_paused = true)]
+    async fn resume_fetches_immediately() {
+        let source = ok_source();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (res_tx, mut res_rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_fetch_loop(
+            source.clone(),
+            crate::config::example_config(),
+            cmd_rx,
+            res_tx,
+        ));
+        res_rx.recv().await.unwrap().unwrap();
+        cmd_tx.send(FetchCommand::SetPaused(true)).unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(
+            source.calls.lock().unwrap().len(),
+            1,
+            "no fetch while paused"
+        );
+        let resumed_at = tokio::time::Instant::now();
+        cmd_tx.send(FetchCommand::SetPaused(false)).unwrap();
+        res_rx.recv().await.unwrap().unwrap();
+        let calls = source.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1] - resumed_at < Duration::from_millis(10));
         drop(cmd_tx);
         drop(res_rx);
         task.await.unwrap();
