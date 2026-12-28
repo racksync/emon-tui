@@ -131,7 +131,7 @@ fn kv_trend_row<'a>(label: &'a str, value: &'a str, trend: &'a str) -> Row<'a> {
 /// Full-width horizontal divider row for the statistics table.
 fn divider_row<'a>() -> Row<'a> {
     const RULE: &str = "─────────────────────────────────────────";
-    Row::new(vec![RULE, RULE]).style(Style::default().fg(Color::Rgb(80, 80, 80)))
+    Row::new(vec![RULE, RULE, RULE]).style(Style::default().fg(Color::Rgb(80, 80, 80)))
 }
 
 pub fn render(f: &mut Frame, app: &AppState) {
@@ -158,15 +158,21 @@ pub fn render_at(
         return;
     }
 
+    // Tables get the height they need (up to 26 rows: 8 for the top cards,
+    // 18 for the summary/system cards) as long as the chart keeps 10; the
+    // chart takes whatever is left (X2, X3).
+    let avail = size.height.saturating_sub(2);
+    let fixed = 3 + 3 + 1; // header, gauges, footer
+    let tables_h = avail.saturating_sub(fixed + 10).clamp(8, 26);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .margin(1)
         .constraints([
-            Constraint::Length(3),      // Header
-            Constraint::Percentage(9),  // Gauges
-            Constraint::Percentage(44), // Data tables + Daily energy (combined)
-            Constraint::Percentage(43), // Charts
-            Constraint::Length(1),      // Footer
+            Constraint::Length(3),        // Header
+            Constraint::Length(3),        // Gauges
+            Constraint::Length(tables_h), // Data tables
+            Constraint::Min(0),           // Chart
+            Constraint::Length(1),        // Footer
         ])
         .split(size);
 
@@ -654,7 +660,7 @@ fn render_charts(f: &mut Frame, app: &AppState, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(10),   // Chart area
+            Constraint::Min(6),    // Chart area
             Constraint::Length(2), // Legend area (increased for multi-line)
         ])
         .split(area);
@@ -818,14 +824,14 @@ fn render_combined_tables(f: &mut Frame, app: &AppState, area: Rect) {
     // Left column: DAILY ENERGY TOTALS (top) + LIFETIME & ADDITIONAL (bottom)
     let left_sections = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(8), Constraint::Min(13)])
+        .constraints([Constraint::Length(8), Constraint::Min(0)])
         .margin(0)
         .split(columns[0]);
 
     // Right column: REALTIME POWER (top) + SYSTEM STATUS (bottom)
     let right_sections = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(8), Constraint::Min(13)])
+        .constraints([Constraint::Length(8), Constraint::Min(0)])
         .margin(0)
         .split(columns[1]);
 
@@ -875,9 +881,9 @@ fn render_realtime_power(f: &mut Frame, app: &AppState, area: Rect) {
             kv_trend_row("  Battery Power", &battery_power_str, battery_trend),
         ],
         &[
-            Constraint::Percentage(40),
-            Constraint::Percentage(35),
-            Constraint::Percentage(25),
+            Constraint::Length(18),
+            Constraint::Min(0),
+            Constraint::Length(10),
         ],
     )
     .block(card(
@@ -918,13 +924,10 @@ fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
     let battery_soc_available = latest.map(|d| d.available.battery_soc).unwrap_or(false);
 
     // Calculate remaining battery capacity if battery_capacity_kwh is configured
+    // Remaining kWh is already in the SOC gauge; the card keeps the % so it
+    // fits the narrow column (X4).
     let battery_soc_str = fmt_opt(battery_soc_available, || {
-        if let Some(capacity_kwh) = app.config.home_assistant.battery_capacity_kwh {
-            let remaining_kwh = (battery_soc_value / 100.0) * capacity_kwh;
-            format!("{:.1}% ({:.2} kWh)", battery_soc_value, remaining_kwh)
-        } else {
-            format!("{:.1}%", battery_soc_value)
-        }
+        format!("{:.1}%", battery_soc_value)
     });
 
     // Check if battery is floating
@@ -1441,12 +1444,15 @@ fn render_summary_stats(f: &mut Frame, app: &AppState, area: Rect) {
         0.0
     };
     // Both halves are needed; one alone would print a fake 0 and 100/0 (Z4).
-    let day_night_consume_str = fmt_opt(day_consume_available && night_consume_available, || {
-        format!(
-            "{:.2}/{:.2} kWh ({:.1}/{:.1}%)",
-            day_consume, night_consume, day_ratio, night_ratio
-        )
+    let day_night_ok = day_consume_available && night_consume_available;
+    let day_night_consume_str = fmt_opt(day_night_ok, || {
+        format!("{:.1}/{:.1} kWh", day_consume, night_consume)
     });
+    let day_night_pct_str = if day_night_ok {
+        format!("{:.0}% / {:.0}%", day_ratio, night_ratio)
+    } else {
+        String::new()
+    };
 
     let pv_forecast_today_str = fmt_opt(pv_forecast_today_available, || {
         format!("{:.2} kWh", pv_forecast_today)
@@ -1462,63 +1468,76 @@ fn render_summary_stats(f: &mut Frame, app: &AppState, area: Rect) {
     });
 
     // Peak dates for the dedicated date rows.
-    let pv_power_peak_date_str = fmt_opt(all_time_pv_power_peak_date_available, || {
+    let pv_power_peak_date_str = if all_time_pv_power_peak_date_available {
         latest
             .map(|d| d.all_time_pv_power_peak_date.clone())
-            .unwrap_or_else(|| String::from("-"))
-    });
-    let pv_yield_peak_date_str = fmt_opt(all_time_pv_yield_peak_date_available, || {
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let pv_yield_peak_date_str = if all_time_pv_yield_peak_date_available {
         latest
             .map(|d| d.all_time_pv_yield_peak_date.clone())
-            .unwrap_or_else(|| String::from("-"))
-    });
-    let daily_pv_power_peak_date_str = fmt_opt(daily_pv_power_peak_date_available, || {
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let daily_pv_power_peak_date_str = if daily_pv_power_peak_date_available {
         latest
             .map(|d| d.daily_pv_power_peak_date.clone())
-            .unwrap_or_else(|| String::from("-"))
-    });
-    let energy_peak_date_str = fmt_opt(all_time_energy_peak_date_available, || {
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let energy_peak_date_str = if all_time_energy_peak_date_available {
         latest
             .map(|d| d.all_time_energy_usage_peak_date.clone())
-            .unwrap_or_else(|| String::from("-"))
-    });
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
-    let date_style = Style::default().fg(theme::TEXT);
+    // One row per figure; a peak's date sits beside its value, so the card
+    // needs 12 rows instead of 21 (X3). Section rules are kept only when
+    // there is room, and rows that do not fit end in a "+N more" line.
+    let groups: [&[(&str, &str, &str)]; 5] = [
+        &[
+            ("Total PV Generated", &total_pv_str, ""),
+            (
+                "PV Peak, All-Time",
+                &pv_power_peak_str,
+                &pv_power_peak_date_str,
+            ),
+            ("PV Yield Peak", &pv_yield_peak_str, &pv_yield_peak_date_str),
+            (
+                "PV Peak, Today",
+                &daily_pv_peak_str,
+                &daily_pv_power_peak_date_str,
+            ),
+        ],
+        &[
+            ("Load Peak, All-Time", &load_peak_str, ""),
+            ("Load Ratio", &load_ratio_str, ""),
+            ("Yesterday Load", &load_energy_yesterday_str, ""),
+            ("Total Load", &load_energy_total_str, ""),
+        ],
+        &[("Energy Peak", &energy_peak_str, &energy_peak_date_str)],
+        &[("Day/Night Use", &day_night_consume_str, &day_night_pct_str)],
+        &[
+            ("PV Forecast Today", &pv_forecast_today_str, ""),
+            ("PV Forecast Left", &pv_forecast_remain_str, ""),
+        ],
+    ];
+    let inner_rows = area.height.saturating_sub(2) as usize;
+    let rows = summary_rows(&groups, inner_rows);
 
     let table = Table::new(
-        vec![
-            // Category 1: PV / Solar Production
-            divider_row(),
-            kv_row("  Total PV Generated", &total_pv_str),
-            kv_row("  All-Time PV Power Peak", &pv_power_peak_str),
-            kv_row_styled("  PV Power Peak Date", &pv_power_peak_date_str, date_style),
-            kv_row("  All-Time PV Yield Peak", &pv_yield_peak_str),
-            kv_row_styled("  PV Yield Peak Date", &pv_yield_peak_date_str, date_style),
-            kv_row("  Today PV Power Peak", &daily_pv_peak_str),
-            kv_row_styled(
-                "  Today PV Power Peak Date",
-                &daily_pv_power_peak_date_str,
-                date_style,
-            ),
-            // Category 2: Load Consumption
-            divider_row(),
-            kv_row("  All-Time Load Peak", &load_peak_str),
-            kv_row("  Load Ratio", &load_ratio_str),
-            kv_row("  Yesterday Load", &load_energy_yesterday_str),
-            kv_row("  Total Load Consumed", &load_energy_total_str),
-            // Category 3: Energy Usage Peak
-            divider_row(),
-            kv_row("  All-Time Energy Peak", &energy_peak_str),
-            kv_row_styled("  Energy Peak Date", &energy_peak_date_str, date_style),
-            // Category 4: Consumption Analysis
-            divider_row(),
-            kv_row("  Day/Night Consumption", &day_night_consume_str),
-            // Category 5: PV Forecast
-            divider_row(),
-            kv_row("  PV Forecast Today", &pv_forecast_today_str),
-            kv_row("  PV Forecast Remain", &pv_forecast_remain_str),
+        rows,
+        &[
+            Constraint::Length(20),
+            Constraint::Length(13),
+            Constraint::Min(0),
         ],
-        &[Constraint::Percentage(50), Constraint::Percentage(50)],
     )
     .block(
         card(
@@ -1528,9 +1547,42 @@ fn render_summary_stats(f: &mut Frame, app: &AppState, area: Rect) {
         )
         .padding(Padding::horizontal(1)),
     )
-    .column_spacing(2);
+    .column_spacing(1);
 
     f.render_widget(table, area);
+}
+
+/// Lay out summary groups into at most `max_rows` rows: rules between
+/// groups only if everything still fits, otherwise a final "+N more" row.
+fn summary_rows<'a>(groups: &[&[(&'a str, &'a str, &'a str)]], max_rows: usize) -> Vec<Row<'a>> {
+    let data: usize = groups.iter().map(|g| g.len()).sum();
+    let with_rules = data + groups.len().saturating_sub(1) <= max_rows;
+    let mut rows = Vec::new();
+    for (gi, group) in groups.iter().enumerate() {
+        if with_rules && gi > 0 {
+            rows.push(divider_row());
+        }
+        for (label, value, extra) in group.iter() {
+            rows.push(Row::new(vec![
+                Span::styled(*label, theme::label()),
+                Span::styled(*value, theme::value()),
+                Span::styled(*extra, theme::dim()),
+            ]));
+        }
+    }
+    if rows.len() > max_rows {
+        let keep = max_rows.saturating_sub(1);
+        let hidden = groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .count()
+            .saturating_sub(keep);
+        rows.truncate(keep);
+        if max_rows > 0 {
+            rows.push(Row::new(vec![format!("+{hidden} more rows")]).style(theme::dim()));
+        }
+    }
+    rows
 }
 
 /// Display text for a required sensor's power: "--" before any data,
@@ -2247,15 +2299,17 @@ mod golden_tests {
     fn missing_required_sensor_is_marked_held_then_redacted() {
         let (app, now) = solar_missing_for(10);
         let text = frame_text(&app, now, 160, 60);
-        assert!(
-            text.contains("Solar Production           5.66 kW (held)"),
-            "{text}"
-        );
-        assert!(text.contains("kW (held)"));
+        let solar_row = |t: &str| {
+            t.lines()
+                .find(|l| l.contains("Solar Production"))
+                .unwrap()
+                .to_string()
+        };
+        assert!(solar_row(&text).contains("5.66 kW (held)"), "{text}");
 
         let (app, now) = solar_missing_for(61);
         let text = frame_text(&app, now, 160, 60);
-        assert!(text.contains("Solar Production           ******"), "{text}");
+        assert!(solar_row(&text).contains("******"), "{text}");
         assert!(!text.contains("(held)"), "{text}");
     }
 
