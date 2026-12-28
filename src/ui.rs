@@ -255,19 +255,19 @@ fn render_header(
     now_mono: Instant,
     now_wall: chrono::DateTime<chrono::Utc>,
 ) {
-    // Age of the last fetch attempt; "--" until the first one completes so we
-    // never show a bogus placeholder age while still connecting.
+    // Age of the last fetch attempt (success or failure); the status badge
+    // beside the title shows the age of the last success.
     let update_age_str = app
         .last_fetch
         .map(|t| {
             let secs = now_mono.saturating_duration_since(t).as_secs_f64();
             if secs < 1.0 {
-                format!("Update: {:.1}s ago", secs)
+                format!("Last try: {:.1}s ago", secs)
             } else {
-                format!("Update: {:.0}s ago", secs)
+                format!("Last try: {:.0}s ago", secs)
             }
         })
-        .unwrap_or_else(|| "Update: --".to_string());
+        .unwrap_or_else(|| "Last try: --".to_string());
 
     // Staleness thresholds scale with the configured fetch interval:
     //   LIVE  when age <= 1.5x interval
@@ -779,7 +779,7 @@ fn render_combined_tables(f: &mut Frame, app: &AppState, area: Rect) {
 
     // Render all four sections
     render_daily_energy_compact(f, app, left_sections[0]);
-    render_reserved_space(f, app, left_sections[1]);
+    render_summary_stats(f, app, left_sections[1]);
     render_realtime_power(f, app, right_sections[0]);
     render_system_status(f, app, right_sections[1]);
 }
@@ -1275,7 +1275,7 @@ fn render_daily_energy_compact(f: &mut Frame, app: &AppState, area: Rect) {
     }
 }
 
-fn render_reserved_space(f: &mut Frame, app: &AppState, area: Rect) {
+fn render_summary_stats(f: &mut Frame, app: &AppState, area: Rect) {
     let latest = app.history.back();
 
     // Get values and availability

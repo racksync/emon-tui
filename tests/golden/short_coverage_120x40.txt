@@ -1,6 +1,6 @@
 
                          Real-time Energy Monitor  ◴ LIVE  0.7s ago  |  2026-01-15 10:00:00 +07
-                      Connected to: http://homeassistant.local:8123  |  Refresh: 5s  |  Update: 0.7s ago
+                     Connected to: http://homeassistant.local:8123  |  Refresh: 5s  |  Last try: 0.7s ago
 
  ╭ SOLAR ──────────────────────────────╮╭ LOAD ───────────────────────────────╮╭ ESS SOC ─────────────────────────────╮
  │███████████   ☀️  5.2 kW              ││████      🏠  1.8 kW (10.0%)          ││██████████🔋  64% (9.83 kWh)           │

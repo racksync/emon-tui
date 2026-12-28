@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, AUTHORIZATION};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
@@ -54,7 +54,6 @@ impl HomeAssistant {
             .client
             .get(&url)
             .header(AUTHORIZATION, format!("Bearer {}", self.token))
-            .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json")
             .send()
             .await

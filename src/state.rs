@@ -26,9 +26,8 @@ const CLOCK_JUMP_THRESHOLD: Duration = Duration::from_secs(5);
 /// Tracks which Home Assistant entities are usable for display.
 /// After a fetch, a field is true only when the entity is configured,
 /// present in the fetched state map, and reporting a valid (non-marker)
-/// state. Before the first fetch, flags derive from configuration alone
-/// (see `From<&Entities>`).
-#[derive(Debug, Clone, Default)]
+/// state. Before the first fetch there is no snapshot at all.
+#[derive(Debug, Clone)]
 pub struct EntityAvailability {
     pub load_current: bool,
     pub battery_power: bool,
@@ -40,10 +39,12 @@ pub struct EntityAvailability {
     pub inverter_voltage: bool,
     pub inverter_frequency: bool,
     // Configured but not read by the UI (inverter status shown from PowerData directly).
+    // Fetched and configurable but not displayed yet (planned for P2 pages).
     #[allow(dead_code)]
     pub inverter_status: bool,
     pub grid_voltage: bool,
     // Configured but not read by the UI.
+    // Fetched and configurable but not displayed yet (planned for P2 pages).
     #[allow(dead_code)]
     pub grid_ct_power: bool,
     pub load_power_factor: bool,
@@ -56,11 +57,13 @@ pub struct EntityAvailability {
     pub day_pv_energy: bool,
     pub total_pv_generation: bool,
     // Configured but not read by the UI.
+    // Fetched and configurable but not displayed yet (planned for P2 pages).
     #[allow(dead_code)]
     pub remaining_solar: bool,
     pub dc_transformer_temp: bool,
     pub radiator_temp: bool,
     // Configured but not read by the UI.
+    // Fetched and configurable but not displayed yet (planned for P2 pages).
     #[allow(dead_code)]
     pub essential_power: bool,
     pub all_time_energy_usage_peak: bool,
@@ -78,56 +81,6 @@ pub struct EntityAvailability {
     pub load_energy_yesterday: bool,
     pub load_energy_total: bool,
     pub day_consume: bool,
-}
-
-impl From<&Entities> for EntityAvailability {
-    /// Derive availability flags from which optional entity ids are configured.
-    /// Used only as the optimistic pre-first-fetch value; after each fetch the
-    /// real availability is computed via `from_states`.
-    fn from(e: &Entities) -> Self {
-        EntityAvailability {
-            load_current: e.load_current.is_some(),
-            battery_power: e.battery_power.is_some(),
-            battery_voltage: e.battery_voltage.is_some(),
-            battery_soc: e.battery_soc.is_some(),
-            battery_temp: e.battery_temp.is_some(),
-            battery_current: e.battery_current.is_some(),
-            inverter_temp: e.inverter_temp.is_some(),
-            inverter_voltage: e.inverter_voltage.is_some(),
-            inverter_frequency: e.inverter_frequency.is_some(),
-            inverter_status: e.inverter_status.is_some(),
-            grid_voltage: e.grid_voltage.is_some(),
-            grid_ct_power: e.grid_ct_power.is_some(),
-            load_power_factor: e.load_power_factor.is_some(),
-            grid_power_factor: e.grid_power_factor.is_some(),
-            day_battery_charge: e.day_battery_charge.is_some(),
-            day_battery_discharge: e.day_battery_discharge.is_some(),
-            day_grid_import: e.day_grid_import.is_some(),
-            day_grid_export: e.day_grid_export.is_some(),
-            day_load_energy: e.day_load_energy.is_some(),
-            day_pv_energy: e.day_pv_energy.is_some(),
-            total_pv_generation: e.total_pv_generation.is_some(),
-            remaining_solar: e.remaining_solar.is_some(),
-            dc_transformer_temp: e.dc_transformer_temp.is_some(),
-            radiator_temp: e.radiator_temp.is_some(),
-            essential_power: e.essential_power.is_some(),
-            all_time_energy_usage_peak: e.all_time_energy_usage_peak.is_some(),
-            all_time_energy_usage_peak_date: e.all_time_energy_usage_peak_date.is_some(),
-            all_time_load_peak: e.all_time_load_peak.is_some(),
-            all_time_pv_power_peak: e.all_time_pv_power_peak.is_some(),
-            all_time_pv_power_peak_date: e.all_time_pv_power_peak_date.is_some(),
-            all_time_pv_yield_peak: e.all_time_pv_yield_peak.is_some(),
-            all_time_pv_yield_peak_date: e.all_time_pv_yield_peak_date.is_some(),
-            daily_pv_power_peak: e.daily_pv_power_peak.is_some(),
-            daily_pv_power_peak_date: e.daily_pv_power_peak_date.is_some(),
-            night_consume: e.night_consume.is_some(),
-            pv_forecast_remain: e.pv_forecast_remain.is_some(),
-            pv_forecast_today: e.pv_forecast_today.is_some(),
-            load_energy_yesterday: e.load_energy_yesterday.is_some(),
-            load_energy_total: e.load_energy_total.is_some(),
-            day_consume: e.day_consume.is_some(),
-        }
-    }
 }
 
 impl EntityAvailability {
@@ -265,6 +218,7 @@ pub struct PowerData {
 
     // Grid readings
     pub grid_voltage: f64,
+    // Fetched and configurable but not displayed yet (planned for P2 pages).
     #[allow(dead_code)]
     pub grid_ct_power: f64,
 
@@ -282,6 +236,7 @@ pub struct PowerData {
 
     // Total energy
     pub total_pv_generation: f64,
+    // Fetched and configurable but not displayed yet (planned for P2 pages).
     #[allow(dead_code)]
     pub remaining_solar: f64,
 
@@ -290,6 +245,7 @@ pub struct PowerData {
     pub radiator_temp: f64,
 
     // Essential power
+    // Fetched and configurable but not displayed yet (planned for P2 pages).
     #[allow(dead_code)]
     pub essential_power: f64,
 
@@ -390,10 +346,6 @@ pub struct AppState {
     /// The error itself stays set (the header keeps showing the failure) until
     /// a successful fetch clears both.
     pub error_acknowledged: bool,
-    /// Consecutive fetch failures, mirrored from applied fetch results. Zero
-    /// while healthy; drives no logic here (the fetch task keeps its own
-    /// counter for backoff) but lets the UI surface degraded connectivity.
-    pub consecutive_failures: u32,
     /// Configured entity ids absent from the last successful fetch (sorted).
     /// Empty when every configured entity was present.
     pub missing_entities: Vec<String>,
@@ -421,7 +373,6 @@ impl AppState {
             last_fetch: None,
             error: None,
             error_acknowledged: false,
-            consecutive_failures: 0,
             missing_entities: Vec::new(),
             paused: false,
             last_update: None,
@@ -462,15 +413,15 @@ impl AppState {
                 self.error = None;
                 self.error_kind = None;
                 self.error_acknowledged = false;
-                self.consecutive_failures = 0;
             }
             Err(failure) => {
+                // last_fetch is the last attempt, failed or not (X6).
+                self.last_fetch = Some(Instant::now());
                 // A previously acknowledged popup stays acknowledged while the
                 // failure streak continues; only a success resets the cycle so
                 // the popup can reappear for the next distinct outage.
                 self.error = Some(failure.message);
                 self.error_kind = Some(failure.kind);
-                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
             }
         }
     }

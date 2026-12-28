@@ -200,7 +200,6 @@ pub struct HomeAssistantConfig {
     pub url: String,
     pub token: String,
     pub entities: Entities,
-    #[allow(dead_code)]
     pub max_solar_power: Option<f64>,
     pub battery_float_voltage: Option<f64>,
     pub battery_capacity_kwh: Option<f64>,
@@ -341,7 +340,6 @@ pub struct Entities {
     // Inverter sensors
     pub inverter_temp: Option<String>,
     pub inverter_voltage: Option<String>,
-    #[allow(dead_code)]
     pub inverter_status: Option<String>,
 
     // Grid sensors
