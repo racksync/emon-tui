@@ -61,10 +61,7 @@ impl HomeAssistant {
             .context("Failed to fetch entity states")?;
 
         if !response.status().is_success() {
-            anyhow::bail!(
-                "Home Assistant API returned status {} for /api/states",
-                response.status()
-            );
+            return Err(HttpStatus(response.status().as_u16()).into());
         }
 
         let states: Vec<EntityState> = response
@@ -81,6 +78,27 @@ impl HomeAssistant {
         Ok(map)
     }
 }
+
+/// Non-success HTTP status from `/api/states`, kept typed so the fetch loop
+/// can tell a bad token (401/403) from a server problem.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HttpStatus(pub u16);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = reqwest::StatusCode::from_u16(self.0)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("");
+        write!(
+            f,
+            "Home Assistant API returned status {} {} for /api/states",
+            self.0, reason
+        )
+    }
+}
+
+impl std::error::Error for HttpStatus {}
 
 /// Where the fetch loop gets entity states from: Home Assistant in normal
 /// runs, a synthetic generator in `--demo`, a fake in tests.

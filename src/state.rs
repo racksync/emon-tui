@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{Config, Entities};
-use crate::homeassistant::{EntityState, StateSource};
+use crate::homeassistant::{EntityState, HttpStatus, StateSource};
 
 /// Hard cap on history entries, enforced after time-based pruning. Protects
 /// against unbounded memory growth if the time-based window ever admits more
@@ -324,6 +324,49 @@ pub struct FetchOutcome {
     pub missing: Vec<String>,
 }
 
+/// What kind of failure a fetch hit. Decides the retry policy and what the
+/// UI tells the user (R5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FailureKind {
+    /// 401/403: the token is wrong or revoked. Retrying will not help.
+    Auth,
+    /// Home Assistant answered with another error status.
+    Server,
+    /// The response could not be parsed.
+    Data,
+    /// Could not reach Home Assistant (DNS, refused, timeout, ...).
+    Network,
+}
+
+/// A failed fetch: its kind plus the full message for the popup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FetchFailure {
+    pub kind: FailureKind,
+    pub message: String,
+}
+
+/// Classify a fetch error by the typed causes in its chain.
+pub(crate) fn classify(err: &anyhow::Error) -> FailureKind {
+    for cause in err.chain() {
+        if let Some(HttpStatus(code)) = cause.downcast_ref::<HttpStatus>() {
+            return if matches!(code, 401 | 403) {
+                FailureKind::Auth
+            } else {
+                FailureKind::Server
+            };
+        }
+        if let Some(e) = cause.downcast_ref::<reqwest::Error>() {
+            if e.is_decode() {
+                return FailureKind::Data;
+            }
+        }
+        if cause.downcast_ref::<serde_json::Error>().is_some() {
+            return FailureKind::Data;
+        }
+    }
+    FailureKind::Network
+}
+
 /// Control messages from the UI loop to the background fetch task.
 #[derive(Debug)]
 pub enum FetchCommand {
@@ -365,6 +408,8 @@ pub struct AppState {
     /// True once the background fetch task has ended on its own (panic or
     /// unexpected exit). No retry will happen after that.
     pub fetch_stopped: bool,
+    /// Kind of the current error, when it came from a fetch.
+    pub error_kind: Option<FailureKind>,
 }
 
 impl AppState {
@@ -382,6 +427,7 @@ impl AppState {
             last_update: None,
             show_help: false,
             fetch_stopped: false,
+            error_kind: None,
         }
     }
 
@@ -396,7 +442,7 @@ impl AppState {
         self.error_acknowledged = false;
     }
 
-    pub fn apply(&mut self, result: Result<FetchOutcome, String>) {
+    pub fn apply(&mut self, result: Result<FetchOutcome, FetchFailure>) {
         match result {
             Ok(outcome) => {
                 self.missing_entities = outcome.missing;
@@ -414,14 +460,16 @@ impl AppState {
                 self.last_fetch = Some(now);
                 self.last_update = Some(now);
                 self.error = None;
+                self.error_kind = None;
                 self.error_acknowledged = false;
                 self.consecutive_failures = 0;
             }
-            Err(message) => {
+            Err(failure) => {
                 // A previously acknowledged popup stays acknowledged while the
                 // failure streak continues; only a success resets the cycle so
                 // the popup can reappear for the next distinct outage.
-                self.error = Some(message);
+                self.error = Some(failure.message);
+                self.error_kind = Some(failure.kind);
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
             }
         }
@@ -455,7 +503,7 @@ pub async fn run_fetch_loop<S: StateSource>(
     source: Arc<S>,
     config: Config,
     mut commands: mpsc::UnboundedReceiver<FetchCommand>,
-    results: mpsc::Sender<Result<FetchOutcome, String>>,
+    results: mpsc::Sender<Result<FetchOutcome, FetchFailure>>,
 ) {
     let interval = Duration::from_millis(config.home_assistant.fetch_interval_ms());
     let mut paused = false;
@@ -465,6 +513,9 @@ pub async fn run_fetch_loop<S: StateSource>(
     let mut last_good: Option<PowerData> = None;
     // Zero delay = fetch immediately at task start.
     let mut next_delay = Duration::ZERO;
+    // After an auth failure only a manual refresh retries: a wrong token
+    // will not fix itself, and hammering HA with it fills its login log (R5).
+    let mut auth_blocked = false;
 
     loop {
         let fetch_now = tokio::select! {
@@ -481,7 +532,7 @@ pub async fn run_fetch_loop<S: StateSource>(
                     false
                 }
             },
-            _ = tokio::time::sleep(next_delay), if !paused => true,
+            _ = tokio::time::sleep(next_delay), if !paused && !auth_blocked => true,
         };
         if !fetch_now {
             continue;
@@ -491,9 +542,13 @@ pub async fn run_fetch_loop<S: StateSource>(
         match &result {
             Ok(outcome) => {
                 consecutive_failures = 0;
+                auth_blocked = false;
                 last_good = Some(outcome.data.clone());
             }
-            Err(_) => consecutive_failures = consecutive_failures.saturating_add(1),
+            Err(failure) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                auth_blocked = failure.kind == FailureKind::Auth;
+            }
         }
 
         // Result channel closed: the main loop exited.
@@ -512,7 +567,7 @@ pub fn spawn_fetch_loop<S: StateSource>(
     source: Arc<S>,
     config: Config,
     commands: mpsc::UnboundedReceiver<FetchCommand>,
-    results: mpsc::Sender<Result<FetchOutcome, String>>,
+    results: mpsc::Sender<Result<FetchOutcome, FetchFailure>>,
 ) -> oneshot::Receiver<String> {
     let inner = tokio::spawn(run_fetch_loop(source, config, commands, results));
     let (tx, rx) = oneshot::channel();
@@ -548,13 +603,16 @@ async fn fetch_power_data<S: StateSource>(
     source: &S,
     config: &Config,
     prev: Option<&PowerData>,
-) -> Result<FetchOutcome, String> {
+) -> Result<FetchOutcome, FetchFailure> {
     let wanted = configured_entity_ids(&config.home_assistant.entities);
     let states = source
         .get_all_states(&wanted)
         .await
         .context("Failed to fetch Home Assistant states")
-        .map_err(|e| format!("{:#}", e))?;
+        .map_err(|e| FetchFailure {
+            kind: classify(&e),
+            message: format!("{:#}", e),
+        })?;
 
     Ok(snapshot_from_states(&states, config, prev, Instant::now()))
 }
@@ -1007,6 +1065,7 @@ mod tests {
     struct FakeSource {
         calls: std::sync::Mutex<Vec<tokio::time::Instant>>,
         fail: bool,
+        status: Option<u16>,
     }
 
     impl StateSource for FakeSource {
@@ -1017,7 +1076,11 @@ mod tests {
         {
             self.calls.lock().unwrap().push(tokio::time::Instant::now());
             let fail = self.fail;
+            let status = self.status;
             async move {
+                if let Some(code) = status {
+                    return Err(HttpStatus(code).into());
+                }
                 if fail {
                     anyhow::bail!("source down");
                 }
@@ -1032,6 +1095,7 @@ mod tests {
         let source = Arc::new(FakeSource {
             calls: std::sync::Mutex::new(Vec::new()),
             fail,
+            status: None,
         });
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (res_tx, mut res_rx) = mpsc::channel(8);
@@ -1071,6 +1135,56 @@ mod tests {
         app.fetch_task_stopped(message);
         assert!(app.fetch_stopped);
         assert!(app.error.as_deref().unwrap().contains("Restart emon"));
+    }
+
+    #[test]
+    fn classify_tells_auth_from_server_from_network() {
+        let auth: anyhow::Error = HttpStatus(401).into();
+        assert_eq!(
+            classify(&auth.context("Failed to fetch")),
+            FailureKind::Auth
+        );
+        assert_eq!(classify(&HttpStatus(403).into()), FailureKind::Auth);
+        assert_eq!(classify(&HttpStatus(500).into()), FailureKind::Server);
+        let bad_json = serde_json::from_str::<u8>("x").unwrap_err();
+        assert_eq!(classify(&bad_json.into()), FailureKind::Data);
+        assert_eq!(
+            classify(&anyhow::anyhow!("connection refused")),
+            FailureKind::Network
+        );
+    }
+
+    // R5: a 401 is not retried on a timer; only a manual refresh retries.
+    #[tokio::test(start_paused = true)]
+    async fn auth_failure_stops_automatic_retries_until_refresh() {
+        let config = crate::config::example_config();
+        let source = Arc::new(FakeSource {
+            calls: std::sync::Mutex::new(Vec::new()),
+            fail: false,
+            status: Some(401),
+        });
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (res_tx, mut res_rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_fetch_loop(source.clone(), config, cmd_rx, res_tx));
+        let first = res_rx.recv().await.unwrap().unwrap_err();
+        assert_eq!(first.kind, FailureKind::Auth);
+        assert!(
+            first.message.contains("401 Unauthorized"),
+            "{}",
+            first.message
+        );
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(source.calls.lock().unwrap().len(), 1, "no timed retry");
+        cmd_tx.send(FetchCommand::Refresh).unwrap();
+        assert!(res_rx.recv().await.unwrap().is_err());
+        assert_eq!(
+            source.calls.lock().unwrap().len(),
+            2,
+            "manual refresh retries"
+        );
+        drop(cmd_tx);
+        drop(res_rx);
+        task.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

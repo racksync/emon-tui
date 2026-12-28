@@ -12,7 +12,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::state::{AppState, Hold, PowerData};
+use crate::state::{AppState, FailureKind, Hold, PowerData};
 
 /// Shared palette and text styles. Every repeated color literal in the UI
 /// lives here; one-off accents stay inline at their single use site.
@@ -278,7 +278,9 @@ fn render_header(
     let stale_base_ms = (interval_ms as u128).max(1000);
 
     let (status_text, status_color) = if app.error.is_some() {
-        if app.paused || app.fetch_stopped {
+        if app.error_kind == Some(FailureKind::Auth) {
+            ("AUTH ERROR", Color::LightRed)
+        } else if app.paused || app.fetch_stopped {
             // Paused means no retry will happen — claiming RECONNECTING
             // would be a lie. The PAUSED marker is shown alongside.
             ("ERROR", Color::LightRed)
@@ -1666,14 +1668,12 @@ fn render_error_popup(f: &mut Frame, app: &AppState, area: Rect) {
         // Clear the area behind the popup
         f.render_widget(Clear, popup_area);
 
+        let (title, next_step) = error_popup_text(app);
         let mut text_lines = vec![
-            Line::from(Span::styled(
-                "⚠ CONNECTION ERROR",
-                theme::bold(Color::Rgb(255, 100, 100)),
-            )),
+            Line::from(Span::styled(title, theme::bold(Color::Rgb(255, 100, 100)))),
             Line::from(""),
             Line::from(Span::styled(
-                "Auto-reconnecting...",
+                next_step,
                 Style::default()
                     .fg(theme::TEXT)
                     .add_modifier(Modifier::ITALIC),
@@ -1690,7 +1690,7 @@ fn render_error_popup(f: &mut Frame, app: &AppState, area: Rect) {
 
         text_lines.push(Line::from(""));
         text_lines.push(Line::from(Span::styled(
-            "Press any key to dismiss or wait for reconnection",
+            "Press any key to dismiss",
             theme::dim().add_modifier(Modifier::ITALIC),
         )));
 
@@ -1705,6 +1705,30 @@ fn render_error_popup(f: &mut Frame, app: &AppState, area: Rect) {
             .alignment(Alignment::Center);
 
         f.render_widget(popup, popup_area);
+    }
+}
+
+/// Popup title and next-step line for the current error. Says what actually
+/// happens next: no "Auto-reconnecting" when nothing will retry (R5).
+fn error_popup_text(app: &AppState) -> (&'static str, &'static str) {
+    if app.fetch_stopped {
+        return ("⚠ BACKGROUND FETCH STOPPED", "No more updates will arrive.");
+    }
+    let title = match app.error_kind {
+        Some(FailureKind::Auth) => {
+            return (
+                "⚠ AUTHENTICATION FAILED",
+                "Check the token in your config, then press r to retry.",
+            )
+        }
+        Some(FailureKind::Server) => "⚠ HOME ASSISTANT ERROR",
+        Some(FailureKind::Data) => "⚠ UNEXPECTED RESPONSE",
+        Some(FailureKind::Network) | None => "⚠ CONNECTION ERROR",
+    };
+    if app.paused {
+        (title, "Paused: press r to retry or space to resume.")
+    } else {
+        (title, "Retrying automatically...")
     }
 }
 
@@ -2110,6 +2134,32 @@ mod golden_tests {
         let text = frame_text(&app, now, 160, 60);
         assert!(text.contains("Solar Production           ******"), "{text}");
         assert!(!text.contains("(held)"), "{text}");
+    }
+
+    // R5: the popup says what will actually happen for each error kind.
+    #[test]
+    fn error_popup_matches_the_failure_kind() {
+        use crate::state::{FailureKind, FetchFailure};
+        let (mut app, now) = live();
+        app.apply(Err(FetchFailure {
+            kind: FailureKind::Auth,
+            message: "Home Assistant API returned status 401 Unauthorized".into(),
+        }));
+        let text = frame_text(&app, now, 120, 40);
+        assert!(text.contains("AUTHENTICATION FAILED"), "{text}");
+        assert!(text.contains("AUTH ERROR"), "{text}");
+        assert!(!text.contains("Retrying automatically"), "{text}");
+
+        let (mut app, now) = live();
+        app.apply(Err(FetchFailure {
+            kind: FailureKind::Network,
+            message: "connection refused".into(),
+        }));
+        app.paused = true;
+        let text = frame_text(&app, now, 120, 40);
+        assert!(text.contains("CONNECTION ERROR"), "{text}");
+        assert!(text.contains("Paused: press r to retry"), "{text}");
+        assert!(!text.contains("Retrying automatically"), "{text}");
     }
 
     #[test]
