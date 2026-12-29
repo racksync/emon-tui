@@ -24,6 +24,12 @@ const MAX_FETCH_INTERVAL_SECONDS: u64 = 86_400;
 /// of labels per frame.
 const MAX_SOLAR_POWER_WATTS: f64 = 1_000_000.0;
 
+/// True when an optional entity id is configured (present and not blank).
+/// An unset sensor is not fetched and its row is hidden.
+pub fn entity_set(id: &Option<String>) -> bool {
+    id.as_deref().is_some_and(|i| !i.trim().is_empty())
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
     pub home_assistant: HomeAssistantConfig,
@@ -600,6 +606,27 @@ pub fn demo_config() -> Config {
 pub(crate) fn example_config() -> Config {
     let mut config: Config =
         toml::from_str(DEFAULT_CONFIG_TEMPLATE).expect("example config parses");
+    config.home_assistant.token = "test-token".to_string();
+    config.normalize();
+    config
+}
+
+/// Test helper: the example config with the given entity keys removed,
+/// as if the user had deleted those lines.
+#[cfg(test)]
+pub(crate) fn example_config_without(keys: &[&str]) -> Config {
+    let text: String = DEFAULT_CONFIG_TEMPLATE
+        .lines()
+        .filter(|l| {
+            !keys.iter().any(|k| {
+                l.trim_start()
+                    .strip_prefix(k)
+                    .is_some_and(|r| r.trim_start().starts_with('='))
+            })
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let mut config: Config = toml::from_str(&text).expect("example config parses");
     config.home_assistant.token = "test-token".to_string();
     config.normalize();
     config

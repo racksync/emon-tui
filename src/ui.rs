@@ -12,6 +12,9 @@ use ratatui::{
     Frame,
 };
 
+use std::borrow::Cow;
+
+use crate::config::entity_set as set;
 use crate::state::{AppState, FailureKind, Hold, PowerData};
 
 /// Shared palette and text styles. Every repeated color literal in the UI
@@ -66,19 +69,20 @@ mod theme {
     }
 }
 
-/// Standard redaction shown for unconfigured/unavailable sensors.
-const REDACTED: &str = "******";
+/// Shown for a configured sensor with no usable reading. A sensor with no
+/// entity id configured is hidden instead.
+const NA: &str = "N/A";
 
 /// Gauge label before the first snapshot arrives (`{}` is the icon).
 const NO_DATA_LABEL: &str = "{} --";
 
-/// Format an optional sensor reading: runs `f` only when the entity is
-/// configured, otherwise yields the standard redaction string.
-fn fmt_opt(available: bool, f: impl FnOnce() -> String) -> String {
-    if available {
-        f()
-    } else {
-        REDACTED.to_string()
+/// Format an optional sensor reading: "--" before the first snapshot, the
+/// value from `f` when the reading is usable, otherwise "N/A".
+fn fmt_opt(latest: Option<&PowerData>, available: bool, f: impl FnOnce() -> String) -> String {
+    match latest {
+        None => "--".to_string(),
+        Some(_) if available => f(),
+        Some(_) => NA.to_string(),
     }
 }
 
@@ -88,7 +92,7 @@ fn fmt_opt(available: bool, f: impl FnOnce() -> String) -> String {
 fn filter_status(raw: &str) -> String {
     let trimmed = raw.trim();
     match trimmed.to_lowercase().as_str() {
-        "" | "unknown" | "unavailable" | "none" | "null" => REDACTED.to_string(),
+        "" | "unknown" | "unavailable" | "none" | "null" => NA.to_string(),
         _ => trimmed.to_string(),
     }
 }
@@ -105,25 +109,37 @@ fn card<'a>(title: &'a str, title_fg: Color, border_fg: Color) -> Block<'a> {
         .style(Style::default().bg(theme::CARD_BG))
 }
 
+/// Value cell: "N/A" is faint so a missing reading does not read as an
+/// alarm; anything else uses `style`.
+fn value_span<'a>(value: impl Into<Cow<'a, str>>, style: Style) -> Span<'a> {
+    let value = value.into();
+    let style = if value == NA { theme::faint() } else { style };
+    Span::styled(value, style)
+}
+
 /// Standard two-column row: grey label, bold white value.
-fn kv_row<'a>(label: &'a str, value: &'a str) -> Row<'a> {
+fn kv_row<'a>(label: &'a str, value: impl Into<Cow<'a, str>>) -> Row<'a> {
     kv_row_styled(label, value, theme::value())
 }
 
 /// Two-column row with a custom style for the value cell (temperature /
 /// voltage / current warnings, date greys).
-fn kv_row_styled<'a>(label: &'a str, value: &'a str, value_style: Style) -> Row<'a> {
+fn kv_row_styled<'a>(
+    label: &'a str,
+    value: impl Into<Cow<'a, str>>,
+    value_style: Style,
+) -> Row<'a> {
     Row::new(vec![
         Span::styled(label, theme::label()),
-        Span::styled(value, value_style),
+        value_span(value, value_style),
     ])
 }
 
 /// Three-column row with a trailing dim trend cell.
-fn kv_trend_row<'a>(label: &'a str, value: &'a str, trend: &'a str) -> Row<'a> {
+fn kv_trend_row<'a>(label: &'a str, value: impl Into<Cow<'a, str>>, trend: &'a str) -> Row<'a> {
     Row::new(vec![
         Span::styled(label, theme::label()),
-        Span::styled(value, theme::value()),
+        value_span(value, theme::value()),
         Span::styled(trend, theme::dim()),
     ])
 }
@@ -158,12 +174,15 @@ pub fn render_at(
         return;
     }
 
-    // Tables get the height they need (up to 26 rows: 8 for the top cards,
-    // 18 for the summary/system cards) as long as the chart keeps 10; the
-    // chart takes whatever is left (X2, X3).
+    // Tables get the height their configured rows need as long as the chart
+    // keeps 10; the chart takes whatever is left (X2, X3). Unconfigured
+    // sensors are hidden, so a smaller setup leaves more room for the chart.
+    let tables = Tables::build(app);
     let avail = size.height.saturating_sub(2);
     let fixed = 3 + 3 + 1; // header, gauges, footer
-    let tables_h = avail.saturating_sub(fixed + 10).clamp(8, 26);
+    let room = avail.saturating_sub(fixed + 10);
+    let tables_h =
+        (tables.top_height() + tables.bottom_height()).min(room.max(tables.top_height()));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .margin(1)
@@ -178,7 +197,7 @@ pub fn render_at(
 
     render_header(f, app, chunks[0], now_mono, now_wall);
     render_main_gauges(f, app, chunks[1]);
-    render_combined_tables(f, app, chunks[2]); // New combined layout
+    render_combined_tables(f, app, &tables, chunks[2]);
     render_charts(f, app, chunks[3]);
     render_footer(f, chunks[4]);
 
@@ -454,13 +473,19 @@ fn gauge<'a>(
 fn render_main_gauges(f: &mut Frame, app: &AppState, area: Rect) {
     let latest = app.history.back();
 
+    // The SOC gauge is shown only when a SOC sensor is configured.
+    let show_soc = set(&app.config.home_assistant.entities.battery_soc);
     let gauge_chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(33),
-            Constraint::Percentage(33),
-            Constraint::Percentage(34),
-        ])
+        .constraints(if show_soc {
+            vec![
+                Constraint::Percentage(33),
+                Constraint::Percentage(33),
+                Constraint::Percentage(34),
+            ]
+        } else {
+            vec![Constraint::Percentage(50), Constraint::Percentage(50)]
+        })
         .margin(0)
         .split(area);
 
@@ -469,7 +494,7 @@ fn render_main_gauges(f: &mut Frame, app: &AppState, area: Rect) {
     let battery_soc = latest.map(|d| d.battery_soc).unwrap_or(0.0);
     let load_ratio_pct = latest.map(|d| d.load_ratio).unwrap_or(0.0);
     // No snapshot yet: show "--", never a fake live 0 (Z2). SOC is optional:
-    // an unavailable sensor is redacted like everywhere else (Z1).
+    // a configured but unusable sensor shows N/A like everywhere else (Z1).
     let has_data = latest.is_some();
     let soc_available = latest.map(|d| d.available.battery_soc).unwrap_or(false);
 
@@ -494,14 +519,14 @@ fn render_main_gauges(f: &mut Frame, app: &AppState, area: Rect) {
     let solar_label = if !has_data {
         NO_DATA_LABEL.replace("{}", "☀️")
     } else if solar_hold == Hold::Expired {
-        format!("☀️ {REDACTED}")
+        format!("☀️ {NA}")
     } else {
         format!("☀️ {:.1} kW{}", solar_val / 1000.0, held(solar_hold))
     };
     let load_label = if !has_data {
         NO_DATA_LABEL.replace("{}", "🏠")
     } else if load_hold == Hold::Expired {
-        format!("🏠 {REDACTED}")
+        format!("🏠 {NA}")
     } else {
         format!(
             "🏠 {:.1} kW ({:.1}%){}",
@@ -515,7 +540,7 @@ fn render_main_gauges(f: &mut Frame, app: &AppState, area: Rect) {
     let soc_label = if !has_data {
         NO_DATA_LABEL.replace("{}", "🔋")
     } else if !soc_available {
-        format!("🔋 {REDACTED}")
+        format!("🔋 {NA}")
     } else if let Some(capacity_kwh) = app.config.home_assistant.battery_capacity_kwh {
         let remaining_kwh = (battery_soc / 100.0) * capacity_kwh;
         format!("🔋 {:.0}% ({:.2} kWh)", battery_soc, remaining_kwh)
@@ -551,6 +576,9 @@ fn render_main_gauges(f: &mut Frame, app: &AppState, area: Rect) {
         ),
         gauge_chunks[1],
     );
+    if !show_soc {
+        return;
+    }
     f.render_widget(
         gauge(
             " ESS SOC ",
@@ -701,7 +729,13 @@ fn render_charts(f: &mut Frame, app: &AppState, area: Rect) {
     let load_segments = chart_segments(&app.history, max_points, max_gap, x_of, |d| {
         d.holds.load.is_live().then_some(d.load)
     });
-    let battery_segments = chart_segments(&app.history, max_points, max_gap, x_of, chart_battery_w);
+    // No battery line or legend entry without a configured battery sensor.
+    let show_battery = set(&app.config.home_assistant.entities.battery_power);
+    let battery_segments = if show_battery {
+        chart_segments(&app.history, max_points, max_gap, x_of, chart_battery_w)
+    } else {
+        Vec::new()
+    };
 
     // Y range: the configured scale, widened if a reading exceeds it, with a
     // "nice" step so labels are evenly spaced and few (U6).
@@ -767,18 +801,22 @@ fn render_charts(f: &mut Frame, app: &AppState, area: Rect) {
     f.render_widget(chart, chunks[0]);
 
     // Render legend at bottom - more compact and cleaner
-    let legend = Paragraph::new(Line::from(vec![
+    let mut spans = vec![
         Span::raw(" "),
         Span::styled("━", Style::default().fg(theme::GOLD)),
         Span::styled(" Solar", theme::bold(theme::TEXT)),
         Span::raw("   "),
         Span::styled("━", Style::default().fg(theme::BLUE)),
         Span::styled(" Load", theme::bold(theme::TEXT)),
-        Span::raw("   "),
-        Span::styled("━", Style::default().fg(theme::GREEN)),
-        Span::styled(" Battery", theme::bold(theme::TEXT)),
-    ]))
-    .alignment(Alignment::Center);
+    ];
+    if show_battery {
+        spans.extend([
+            Span::raw("   "),
+            Span::styled("━", Style::default().fg(theme::GREEN)),
+            Span::styled(" Battery", theme::bold(theme::TEXT)),
+        ]);
+    }
+    let legend = Paragraph::new(Line::from(spans)).alignment(Alignment::Center);
 
     f.render_widget(legend, chunks[1]);
 }
@@ -808,42 +846,106 @@ fn render_footer(f: &mut Frame, area: Rect) {
     f.render_widget(footer, area);
 }
 
-fn render_combined_tables(f: &mut Frame, app: &AppState, area: Rect) {
-    // Split into two columns
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .margin(0)
-        .split(area);
-
-    // Card heights (without column headers, just card title + borders):
-    // Top row: max(DAILY ENERGY 6 rows, REALTIME 5 rows) + borders(2) = 8 lines
-    // Bottom row: max(LIFETIME 1 row, SYSTEM STATUS 11 rows) + borders(2) = 13 lines
-    // Both cards in the same horizontal row get equal height
-
-    // Left column: DAILY ENERGY TOTALS (top) + LIFETIME & ADDITIONAL (bottom)
-    let left_sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(8), Constraint::Min(0)])
-        .margin(0)
-        .split(columns[0]);
-
-    // Right column: REALTIME POWER (top) + SYSTEM STATUS (bottom)
-    let right_sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(8), Constraint::Min(0)])
-        .margin(0)
-        .split(columns[1]);
-
-    // Render all four sections
-    render_daily_energy_compact(f, app, left_sections[0]);
-    render_summary_stats(f, app, left_sections[1]);
-    render_realtime_power(f, app, right_sections[0]);
-    render_system_status(f, app, right_sections[1]);
+/// Every data card, built once per frame from the sensors the config names.
+/// A sensor with no entity id is left out; a card with no rows is hidden,
+/// and the layout is sized from what remains.
+struct Tables {
+    daily: Vec<DailyItem>,
+    realtime: Vec<Row<'static>>,
+    summary: Vec<Vec<SummaryRow>>,
+    system: Vec<SysCard>,
 }
 
-fn render_realtime_power(f: &mut Frame, app: &AppState, area: Rect) {
+/// One bar of the daily energy card: label, kWh, available, color.
+type DailyItem = (&'static str, f64, bool, Color);
+
+/// One summary line: label, value, extra (date or split).
+type SummaryRow = (&'static str, String, String);
+
+/// One system status card (BATTERY, LOAD, GRID, INVERTER).
+struct SysCard {
+    title: &'static str,
+    color: Color,
+    label_width: u16,
+    rows: Vec<Row<'static>>,
+}
+
+impl Tables {
+    fn build(app: &AppState) -> Self {
+        Tables {
+            daily: daily_items(app),
+            realtime: realtime_rows(app),
+            summary: summary_groups(app),
+            system: system_cards(app),
+        }
+    }
+
+    /// Height of the top card row: the taller of the two cards.
+    fn top_height(&self) -> u16 {
+        self.daily.len().max(self.realtime.len()) as u16 + 2
+    }
+
+    /// Height the summary and system cards need to show every row.
+    fn bottom_height(&self) -> u16 {
+        let data: usize = self.summary.iter().map(Vec::len).sum();
+        let summary = if data == 0 {
+            0
+        } else {
+            data + self.summary.len() - 1 + 2
+        };
+        let system: usize = self
+            .system
+            .chunks(2)
+            .map(|pair| pair.iter().map(|c| c.rows.len()).max().unwrap_or(0) + 2)
+            .sum();
+        summary.max(system) as u16
+    }
+}
+
+/// Two columns when both sides have content, otherwise the one side
+/// that does takes the full width.
+fn split_pair(area: Rect, left: bool, right: bool) -> (Option<Rect>, Option<Rect>) {
+    match (left, right) {
+        (true, true) => {
+            let c = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(area);
+            (Some(c[0]), Some(c[1]))
+        }
+        (true, false) => (Some(area), None),
+        (false, true) => (None, Some(area)),
+        (false, false) => (None, None),
+    }
+}
+
+fn render_combined_tables(f: &mut Frame, app: &AppState, tables: &Tables, area: Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(tables.top_height()), Constraint::Min(0)])
+        .split(area);
+
+    let (daily, realtime) = split_pair(rows[0], !tables.daily.is_empty(), true);
+    if let Some(a) = daily {
+        render_daily_energy_compact(f, app, &tables.daily, a);
+    }
+    if let Some(a) = realtime {
+        render_realtime_power(f, &tables.realtime, a);
+    }
+
+    let has_summary = tables.summary.iter().any(|g| !g.is_empty());
+    let (summary, system) = split_pair(rows[1], has_summary, !tables.system.is_empty());
+    if let Some(a) = summary {
+        render_summary_stats(f, &tables.summary, a);
+    }
+    if let Some(a) = system {
+        render_system_status(f, &tables.system, a);
+    }
+}
+
+fn realtime_rows(app: &AppState) -> Vec<Row<'static>> {
     let latest = app.history.back();
+    let e = &app.config.home_assistant.entities;
 
     let battery_power = latest.map(|d| d.battery_power).unwrap_or(0.0);
     let battery_voltage = latest.map(|d| d.battery_voltage).unwrap_or(0.0);
@@ -855,31 +957,46 @@ fn render_realtime_power(f: &mut Frame, app: &AppState, area: Rect) {
         get_power_trend(&app.history, |d| live(d.grid_import, d.holds.grid_import));
     let grid_export_trend =
         get_power_trend(&app.history, |d| live(d.grid_export, d.holds.grid_export));
-    let battery_trend = get_power_trend(&app.history, chart_battery_w);
 
-    // Check if battery is floating
-    let is_floating = is_battery_floating(app, battery_voltage, battery_power);
-
-    // "--" before the first snapshot (Z2); "(held)"/"******" for a missing
+    // "--" before the first snapshot (Z2); "(held)"/"N/A" for a missing
     // required sensor (Z6).
-    let solar_val_str = required_kw(latest, solar_of);
-    let load_val_str = required_kw(latest, load_of);
-    let grid_import_str = required_kw(latest, grid_import_of);
-    let grid_export_str = required_kw(latest, grid_export_of);
+    let mut rows = vec![
+        kv_trend_row(
+            "  Solar Production",
+            required_kw(latest, solar_of),
+            solar_trend,
+        ),
+        kv_trend_row(
+            "  Load Consumption",
+            required_kw(latest, load_of),
+            load_trend,
+        ),
+        kv_trend_row(
+            "  Grid Import",
+            required_kw(latest, grid_import_of),
+            grid_import_trend,
+        ),
+        kv_trend_row(
+            "  Grid Export",
+            required_kw(latest, grid_export_of),
+            grid_export_trend,
+        ),
+    ];
+    if set(&e.battery_power) {
+        let is_floating = is_battery_floating(app, battery_voltage, battery_power);
+        let available = latest.map(|d| d.available.battery_power).unwrap_or(false);
+        let value = fmt_opt(latest, available, || {
+            format_battery_power(battery_power, is_floating)
+        });
+        let trend = get_power_trend(&app.history, chart_battery_w);
+        rows.push(kv_trend_row("  Battery Power", value, trend));
+    }
+    rows
+}
 
-    let battery_power_available = latest.map(|d| d.available.battery_power).unwrap_or(false);
-    let battery_power_str = fmt_opt(battery_power_available, || {
-        format_battery_power(battery_power, is_floating)
-    });
-
-    let main_table = Table::new(
-        vec![
-            kv_trend_row("  Solar Production", &solar_val_str, solar_trend),
-            kv_trend_row("  Load Consumption", &load_val_str, load_trend),
-            kv_trend_row("  Grid Import", &grid_import_str, grid_import_trend),
-            kv_trend_row("  Grid Export", &grid_export_str, grid_export_trend),
-            kv_trend_row("  Battery Power", &battery_power_str, battery_trend),
-        ],
+fn render_realtime_power(f: &mut Frame, rows: &[Row<'static>], area: Rect) {
+    let table = Table::new(
+        rows.to_vec(),
         &[
             Constraint::Length(18),
             Constraint::Min(0),
@@ -892,288 +1009,321 @@ fn render_realtime_power(f: &mut Frame, app: &AppState, area: Rect) {
         Color::Rgb(0, 180, 220),
     ))
     .column_spacing(2);
-
-    f.render_widget(main_table, area);
+    f.render_widget(table, area);
 }
 
-fn render_system_status(f: &mut Frame, app: &AppState, area: Rect) {
+fn system_cards(app: &AppState) -> Vec<SysCard> {
     let latest = app.history.back();
+    let e = &app.config.home_assistant.entities;
+    let avail = |get: fn(&PowerData) -> bool| latest.map(get).unwrap_or(false);
+    let val = |get: fn(&PowerData) -> f64| latest.map(get).unwrap_or(0.0);
 
-    let battery_voltage = latest.map(|d| d.battery_voltage).unwrap_or(0.0);
-    let battery_power = latest.map(|d| d.battery_power).unwrap_or(0.0);
-    let battery_temp = latest.map(|d| d.battery_temp).unwrap_or(0.0);
-    let battery_current = latest.map(|d| d.battery_current).unwrap_or(0.0);
-    let load_current = latest.map(|d| d.load_current).unwrap_or(0.0);
-    let load_power_factor = latest.map(|d| d.load_power_factor).unwrap_or(0.0);
-    let grid_power_factor = latest.map(|d| d.grid_power_factor).unwrap_or(0.0);
-    let inverter_temp = latest.map(|d| d.inverter_temp).unwrap_or(0.0);
-    let inverter_voltage = latest.map(|d| d.inverter_voltage).unwrap_or(0.0);
-    // The raw HA state is filtered so "unknown"/"unavailable" never show up
-    // as if they were a real inverter status.
-    let inverter_status = filter_status(
-        latest
-            .map(|d| d.inverter_status.as_str())
-            .unwrap_or("Unknown"),
-    );
-    let grid_voltage = latest.map(|d| d.grid_voltage).unwrap_or(0.0);
-    let inverter_freq = latest.map(|d| d.inverter_frequency).unwrap_or(0.0);
-    let dc_trans_temp = latest.map(|d| d.dc_transformer_temp).unwrap_or(0.0);
-    let radiator_temp = latest.map(|d| d.radiator_temp).unwrap_or(0.0);
-
-    let battery_soc_value = battery_soc(latest);
-    let battery_soc_available = latest.map(|d| d.available.battery_soc).unwrap_or(false);
-
-    // Calculate remaining battery capacity if battery_capacity_kwh is configured
-    // Remaining kWh is already in the SOC gauge; the card keeps the % so it
-    // fits the narrow column (X4).
-    let battery_soc_str = fmt_opt(battery_soc_available, || {
-        format!("{:.1}%", battery_soc_value)
-    });
-
-    // Check if battery is floating
+    let battery_voltage = val(|d| d.battery_voltage);
+    let battery_power = val(|d| d.battery_power);
     let is_floating = is_battery_floating(app, battery_voltage, battery_power);
 
-    let battery_voltage_available = latest.map(|d| d.available.battery_voltage).unwrap_or(false);
-    let battery_voltage_str = fmt_opt(battery_voltage_available, || {
-        if is_floating {
-            format!("{:.1} V 🟢FLOAT", battery_voltage)
+    // Warning colors judge real readings only: an "N/A" stays neutral
+    // instead of e.g. red for a fake 0 V (Z5).
+    let warn = |available: bool, color: Color| -> Style {
+        theme::bold(if available { color } else { Color::White })
+    };
+    let temp_color = |temp: f64| -> Color {
+        if temp >= 35.0 {
+            Color::Rgb(255, 165, 0)
         } else {
-            format!("{:.1} V", battery_voltage)
+            Color::White
         }
-    });
-
-    let battery_current_available = latest.map(|d| d.available.battery_current).unwrap_or(false);
-    let battery_current_str = fmt_opt(battery_current_available, || {
-        format!("{:.1} A", battery_current)
-    });
-    let load_current_available = latest.map(|d| d.available.load_current).unwrap_or(false);
-    let load_current_str = fmt_opt(load_current_available, || format!("{:.1} A", load_current));
-    let load_power_str = required_kw(latest, load_of);
-    let load_power_factor_available = latest
-        .map(|d| d.available.load_power_factor)
-        .unwrap_or(false);
-    let load_power_factor_str = fmt_opt(load_power_factor_available, || {
-        format!("{:.2}", load_power_factor)
-    });
-    let grid_power_factor_available = latest
-        .map(|d| d.available.grid_power_factor)
-        .unwrap_or(false);
-    let grid_power_factor_str = fmt_opt(grid_power_factor_available, || {
-        format!("{:.2}", grid_power_factor)
-    });
-
-    let battery_temp_available = latest.map(|d| d.available.battery_temp).unwrap_or(false);
-    let battery_temp_str = fmt_opt(battery_temp_available, || format!("{:.1} °C", battery_temp));
-    let inverter_temp_available = latest.map(|d| d.available.inverter_temp).unwrap_or(false);
-    let inverter_temp_str = fmt_opt(inverter_temp_available, || {
-        format!("{:.1} °C", inverter_temp)
-    });
-    let inverter_voltage_available = latest
-        .map(|d| d.available.inverter_voltage)
-        .unwrap_or(false);
-    let inverter_voltage_str = fmt_opt(inverter_voltage_available, || {
-        format!("{:.1} V", inverter_voltage)
-    });
-
-    let grid_voltage_available = latest.map(|d| d.available.grid_voltage).unwrap_or(false);
-    let grid_voltage_str = fmt_opt(grid_voltage_available, || format!("{:.1} V", grid_voltage));
-    let inverter_freq_available = latest
-        .map(|d| d.available.inverter_frequency)
-        .unwrap_or(false);
-    let inverter_freq_str = fmt_opt(inverter_freq_available, || {
-        format!("{:.1} Hz", inverter_freq)
-    });
-    let dc_trans_temp_available = latest
-        .map(|d| d.available.dc_transformer_temp)
-        .unwrap_or(false);
-    let dc_trans_temp_str = fmt_opt(dc_trans_temp_available, || {
-        format!("{:.1} °C", dc_trans_temp)
-    });
-    let radiator_temp_available = latest.map(|d| d.available.radiator_temp).unwrap_or(false);
-    let radiator_temp_str = fmt_opt(radiator_temp_available, || {
-        format!("{:.1} °C", radiator_temp)
-    });
-
-    // Warning colors judge real readings only: a redacted "******" stays
-    // neutral instead of e.g. red for a fake 0 V (Z5).
-    let warn = |available: bool, color: Color| -> Color {
-        if available {
-            color
+    };
+    let voltage_color = |voltage: f64| -> Color {
+        if voltage < 210.0 {
+            Color::Red
+        } else if voltage < 220.0 {
+            Color::Rgb(255, 165, 0)
+        } else {
+            Color::White
+        }
+    };
+    let current_color = |current: f64| -> Color {
+        if current >= 100.0 {
+            Color::Red
+        } else if current >= 80.0 {
+            Color::Rgb(255, 165, 0)
         } else {
             Color::White
         }
     };
 
-    // Helper function to get temperature color (white for normal, only warn on high temps)
-    let get_temp_color = |temp: f64| -> Color {
-        if temp >= 35.0 {
-            Color::Rgb(255, 165, 0) // Orange for high temp
-        } else {
-            Color::White // White for normal temps
+    // A plain reading: hidden when not configured, "N/A" when configured
+    // but not usable.
+    let plain = |rows: &mut Vec<Row<'static>>,
+                 id: &Option<String>,
+                 label: &'static str,
+                 ok: fn(&PowerData) -> bool,
+                 text: &dyn Fn() -> String| {
+        if set(id) {
+            rows.push(kv_row(label, fmt_opt(latest, avail(ok), text)));
+        }
+    };
+    // A reading with a warning color.
+    let colored = |rows: &mut Vec<Row<'static>>,
+                   id: &Option<String>,
+                   label: &'static str,
+                   ok: fn(&PowerData) -> bool,
+                   text: &dyn Fn() -> String,
+                   color: Color| {
+        if set(id) {
+            let available = avail(ok);
+            rows.push(kv_row_styled(
+                label,
+                fmt_opt(latest, available, text),
+                warn(available, color),
+            ));
         }
     };
 
-    // Helper function to get AC voltage color (white for normal, only warn on low voltage)
-    let get_voltage_color = |voltage: f64| -> Color {
-        if voltage < 210.0 {
-            Color::Red // Red for critical low
-        } else if voltage < 220.0 {
-            Color::Rgb(255, 165, 0) // Orange for low voltage
-        } else {
-            Color::White // White for normal voltage
-        }
-    };
+    let mut battery = Vec::new();
+    let soc = battery_soc(latest);
+    plain(
+        &mut battery,
+        &e.battery_soc,
+        "  SOC",
+        |d| d.available.battery_soc,
+        &|| format!("{:.1}%", soc),
+    );
+    plain(
+        &mut battery,
+        &e.battery_voltage,
+        "  Voltage",
+        |d| d.available.battery_voltage,
+        &|| {
+            if is_floating {
+                format!("{:.1} V 🟢FLOAT", battery_voltage)
+            } else {
+                format!("{:.1} V", battery_voltage)
+            }
+        },
+    );
+    let battery_current = val(|d| d.battery_current);
+    plain(
+        &mut battery,
+        &e.battery_current,
+        "  Current",
+        |d| d.available.battery_current,
+        &|| format!("{:.1} A", battery_current),
+    );
+    let battery_temp = val(|d| d.battery_temp);
+    colored(
+        &mut battery,
+        &e.battery_temp,
+        "  Temperature",
+        |d| d.available.battery_temp,
+        &|| format!("{:.1} °C", battery_temp),
+        temp_color(battery_temp),
+    );
 
-    // Helper function to get current color (white for normal, warn on high current)
-    let get_current_color = |current: f64| -> Color {
-        if current >= 100.0 {
-            Color::Red // Red for very high current
-        } else if current >= 80.0 {
-            Color::Rgb(255, 165, 0) // Orange for high current
-        } else {
-            Color::White // White for normal current
-        }
-    };
+    // Load power repeats the realtime card, so the LOAD card is shown only
+    // when at least one of its own sensors is configured.
+    let mut load = vec![kv_row("  Power", required_kw(latest, load_of))];
+    let inverter_voltage = val(|d| d.inverter_voltage);
+    colored(
+        &mut load,
+        &e.inverter_voltage,
+        "  Voltage",
+        |d| d.available.inverter_voltage,
+        &|| format!("{:.1} V", inverter_voltage),
+        voltage_color(inverter_voltage),
+    );
+    let load_current = val(|d| d.load_current);
+    colored(
+        &mut load,
+        &e.load_current,
+        "  Current",
+        |d| d.available.load_current,
+        &|| format!("{:.1} A", load_current),
+        current_color(load_current),
+    );
+    let load_pf = val(|d| d.load_power_factor);
+    plain(
+        &mut load,
+        &e.load_power_factor,
+        "  Power Factor",
+        |d| d.available.load_power_factor,
+        &|| format!("{:.2}", load_pf),
+    );
 
-    // Split area into 2x2 grid
-    let vertical_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(area);
+    if load.len() == 1 {
+        load.clear();
+    }
 
-    let top_chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(vertical_chunks[0]);
+    let mut grid = Vec::new();
+    let grid_voltage = val(|d| d.grid_voltage);
+    colored(
+        &mut grid,
+        &e.grid_voltage,
+        "  Voltage",
+        |d| d.available.grid_voltage,
+        &|| format!("{:.1} V", grid_voltage),
+        voltage_color(grid_voltage),
+    );
+    let freq = val(|d| d.inverter_frequency);
+    plain(
+        &mut grid,
+        &e.inverter_frequency,
+        "  Frequency",
+        |d| d.available.inverter_frequency,
+        &|| format!("{:.1} Hz", freq),
+    );
+    let grid_pf = val(|d| d.grid_power_factor);
+    plain(
+        &mut grid,
+        &e.grid_power_factor,
+        "  Power Factor",
+        |d| d.available.grid_power_factor,
+        &|| format!("{:.2}", grid_pf),
+    );
 
-    let bottom_chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(vertical_chunks[1]);
+    let mut inverter = Vec::new();
+    // The raw HA state is filtered so "unknown"/"unavailable" never show up
+    // as if they were a real inverter status.
+    let status = latest
+        .map(|d| filter_status(&d.inverter_status))
+        .unwrap_or_default();
+    plain(
+        &mut inverter,
+        &e.inverter_status,
+        "  Status",
+        |d| d.available.inverter_status,
+        &|| status.clone(),
+    );
+    for (id, label, ok, get) in [
+        (
+            &e.inverter_temp,
+            "  Temperature",
+            (|d: &PowerData| d.available.inverter_temp) as fn(&PowerData) -> bool,
+            (|d: &PowerData| d.inverter_temp) as fn(&PowerData) -> f64,
+        ),
+        (
+            &e.radiator_temp,
+            "  AC Temp",
+            |d| d.available.radiator_temp,
+            |d| d.radiator_temp,
+        ),
+        (
+            &e.dc_transformer_temp,
+            "  DC Combiner",
+            |d| d.available.dc_transformer_temp,
+            |d| d.dc_transformer_temp,
+        ),
+    ] {
+        let t = val(get);
+        colored(
+            &mut inverter,
+            id,
+            label,
+            ok,
+            &|| format!("{:.1} °C", t),
+            temp_color(t),
+        );
+    }
 
-    // Top-left: BATTERY
-    let battery_table = Table::new(
-        vec![
-            kv_row("  SOC", &battery_soc_str),
-            kv_row("  Voltage", &battery_voltage_str),
-            kv_row("  Current", &battery_current_str),
-            kv_row_styled(
-                "  Temperature",
-                &battery_temp_str,
-                theme::bold(warn(battery_temp_available, get_temp_color(battery_temp))),
-            ),
-        ],
-        &[Constraint::Length(14), Constraint::Min(0)],
-    )
-    .block(card(" BATTERY ", theme::ACCENT, theme::ACCENT))
-    .column_spacing(3);
-
-    // Top-right: LOAD
-    let load_table = Table::new(
-        vec![
-            kv_row("  Power", &load_power_str),
-            kv_row_styled(
-                "  Voltage",
-                &inverter_voltage_str,
-                theme::bold(warn(
-                    inverter_voltage_available,
-                    get_voltage_color(inverter_voltage),
-                )),
-            ),
-            kv_row_styled(
-                "  Current",
-                &load_current_str,
-                theme::bold(warn(
-                    load_current_available,
-                    get_current_color(load_current),
-                )),
-            ),
-            kv_row("  Power Factor", &load_power_factor_str),
-        ],
-        &[Constraint::Length(15), Constraint::Min(0)],
-    )
-    .block(card(" LOAD ", theme::BLUE, theme::BLUE))
-    .column_spacing(3);
-
-    // Bottom-left: GRID
-    let grid_table = Table::new(
-        vec![
-            kv_row_styled(
-                "  Voltage",
-                &grid_voltage_str,
-                theme::bold(warn(
-                    grid_voltage_available,
-                    get_voltage_color(grid_voltage),
-                )),
-            ),
-            kv_row("  Frequency", &inverter_freq_str),
-            kv_row("  Power Factor", &grid_power_factor_str),
-        ],
-        &[Constraint::Length(15), Constraint::Min(0)],
-    )
-    .block(card(
-        " GRID ",
-        Color::Rgb(100, 255, 150),
-        Color::Rgb(100, 255, 150),
-    ))
-    .column_spacing(3);
-
-    // Bottom-right: INVERTER
-    let inverter_table = Table::new(
-        vec![
-            kv_row("  Status", &inverter_status),
-            kv_row_styled(
-                "  Temperature",
-                &inverter_temp_str,
-                theme::bold(warn(inverter_temp_available, get_temp_color(inverter_temp))),
-            ),
-            kv_row_styled(
-                "  AC Temp",
-                &radiator_temp_str,
-                theme::bold(warn(radiator_temp_available, get_temp_color(radiator_temp))),
-            ),
-            kv_row_styled(
-                "  DC Combiner",
-                &dc_trans_temp_str,
-                theme::bold(warn(dc_trans_temp_available, get_temp_color(dc_trans_temp))),
-            ),
-        ],
-        &[Constraint::Length(14), Constraint::Min(0)],
-    )
-    .block(card(
-        " INVERTER ",
-        Color::Rgb(255, 200, 100),
-        Color::Rgb(255, 200, 100),
-    ))
-    .column_spacing(3);
-
-    // Render all 4 tables
-    f.render_widget(battery_table, top_chunks[0]);
-    f.render_widget(load_table, top_chunks[1]);
-    f.render_widget(grid_table, bottom_chunks[0]);
-    f.render_widget(inverter_table, bottom_chunks[1]);
+    [
+        (" BATTERY ", theme::ACCENT, 14, battery),
+        (" LOAD ", theme::BLUE, 15, load),
+        (" GRID ", Color::Rgb(100, 255, 150), 15, grid),
+        (" INVERTER ", Color::Rgb(255, 200, 100), 14, inverter),
+    ]
+    .into_iter()
+    .filter(|(_, _, _, rows)| !rows.is_empty())
+    .map(|(title, color, label_width, rows)| SysCard {
+        title,
+        color,
+        label_width,
+        rows,
+    })
+    .collect()
 }
 
-fn render_daily_energy_compact(f: &mut Frame, app: &AppState, area: Rect) {
+/// System cards two to a row; an odd last card takes the full width. Each
+/// row is as tall as its taller card.
+fn render_system_status(f: &mut Frame, cards: &[SysCard], area: Rect) {
+    let pairs: Vec<&[SysCard]> = cards.chunks(2).collect();
+    let heights: Vec<Constraint> = pairs
+        .iter()
+        .map(|p| Constraint::Length(p.iter().map(|c| c.rows.len()).max().unwrap_or(0) as u16 + 2))
+        .chain(std::iter::once(Constraint::Min(0)))
+        .collect();
+    let bands = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(heights)
+        .split(area);
+    for (band, pair) in bands.iter().zip(pairs) {
+        let (l, r) = split_pair(*band, true, pair.len() > 1);
+        for (rect, c) in [l, r].into_iter().flatten().zip(pair) {
+            let table = Table::new(
+                c.rows.clone(),
+                &[Constraint::Length(c.label_width), Constraint::Min(0)],
+            )
+            .block(card(c.title, c.color, c.color))
+            .column_spacing(3);
+            f.render_widget(table, rect);
+        }
+    }
+}
+
+fn daily_items(app: &AppState) -> Vec<DailyItem> {
     let latest = app.history.back();
+    let e = &app.config.home_assistant.entities;
+    type Get = fn(&PowerData) -> (f64, bool);
+    let items: [(&Option<String>, &'static str, Get, Color); 6] = [
+        (
+            &e.day_pv_energy,
+            "PV Generation",
+            |d| (d.day_pv_energy, d.available.day_pv_energy),
+            theme::GOLD,
+        ),
+        (
+            &e.day_load_energy,
+            "Load Consumption",
+            |d| (d.day_load_energy, d.available.day_load_energy),
+            theme::BLUE,
+        ),
+        (
+            &e.day_battery_charge,
+            "Battery Charge",
+            |d| (d.day_battery_charge, d.available.day_battery_charge),
+            theme::GREEN,
+        ),
+        (
+            &e.day_battery_discharge,
+            "Battery Discharge",
+            |d| (d.day_battery_discharge, d.available.day_battery_discharge),
+            Color::Rgb(255, 165, 0),
+        ),
+        (
+            &e.day_grid_import,
+            "Grid Import",
+            |d| (d.day_grid_import, d.available.day_grid_import),
+            Color::Rgb(255, 100, 100),
+        ),
+        (
+            &e.day_grid_export,
+            "Grid Export",
+            |d| (d.day_grid_export, d.available.day_grid_export),
+            theme::ACCENT,
+        ),
+    ];
+    items
+        .into_iter()
+        .filter(|(id, ..)| set(id))
+        .map(|(_, label, get, color)| {
+            let (value, available) = latest.map(get).unwrap_or((0.0, false));
+            (label, value, available, color)
+        })
+        .collect()
+}
 
-    let day_pv = latest.map(|d| d.day_pv_energy).unwrap_or(0.0);
-    let day_pv_available = latest.map(|d| d.available.day_pv_energy).unwrap_or(false);
-    let day_load = latest.map(|d| d.day_load_energy).unwrap_or(0.0);
-    let day_load_available = latest.map(|d| d.available.day_load_energy).unwrap_or(false);
-    let day_bat_charge = latest.map(|d| d.day_battery_charge).unwrap_or(0.0);
-    let day_bat_charge_available = latest
-        .map(|d| d.available.day_battery_charge)
-        .unwrap_or(false);
-    let day_bat_discharge = latest.map(|d| d.day_battery_discharge).unwrap_or(0.0);
-    let day_bat_discharge_available = latest
-        .map(|d| d.available.day_battery_discharge)
-        .unwrap_or(false);
-    let day_grid_import = latest.map(|d| d.day_grid_import).unwrap_or(0.0);
-    let day_grid_import_available = latest.map(|d| d.available.day_grid_import).unwrap_or(false);
-    let day_grid_export = latest.map(|d| d.day_grid_export).unwrap_or(0.0);
-    let day_grid_export_available = latest.map(|d| d.available.day_grid_export).unwrap_or(false);
-
+fn render_daily_energy_compact(f: &mut Frame, app: &AppState, items: &[DailyItem], area: Rect) {
+    let has_data = app.history.back().is_some();
     // Configurable scale from config, default to 100 kWh
     let max_scale = app.config.home_assistant.max_daily_energy.unwrap_or(100.0);
 
@@ -1199,40 +1349,6 @@ fn render_daily_energy_compact(f: &mut Frame, app: &AppState, area: Rect) {
 
     // Render each bar
     let bar_height = 1;
-    let items = [
-        ("PV Generation", day_pv, day_pv_available, theme::GOLD),
-        (
-            "Load Consumption",
-            day_load,
-            day_load_available,
-            theme::BLUE,
-        ),
-        (
-            "Battery Charge",
-            day_bat_charge,
-            day_bat_charge_available,
-            theme::GREEN,
-        ),
-        (
-            "Battery Discharge",
-            day_bat_discharge,
-            day_bat_discharge_available,
-            Color::Rgb(255, 165, 0),
-        ),
-        (
-            "Grid Import",
-            day_grid_import,
-            day_grid_import_available,
-            Color::Rgb(255, 100, 100),
-        ),
-        (
-            "Grid Export",
-            day_grid_export,
-            day_grid_export_available,
-            theme::ACCENT,
-        ),
-    ];
-
     for (idx, (label, value, available, color)) in items.iter().enumerate() {
         let y = inner.y + idx as u16;
         if y >= inner.y + inner.height {
@@ -1252,12 +1368,12 @@ fn render_daily_energy_compact(f: &mut Frame, app: &AppState, area: Rect) {
             0.0
         };
         let filled_bar_width = (normalized_value * bar_width as f64) as u16;
-        let percentage = if *available {
-            (value / max_scale) * 100.0
-        } else {
-            0.0
+        let percentage = (value / max_scale) * 100.0;
+        let value_str = match (has_data, *available) {
+            (false, _) => "--".to_string(),
+            (true, true) => format!("{:>6.2} kWh", value),
+            (true, false) => NA.to_string(),
         };
-        let value_str = fmt_opt(*available, || format!("{:>6.2} kWh", value));
 
         // Render label (right-aligned) with dimmed color for better hierarchy
         if label_width > 0 {
@@ -1266,15 +1382,19 @@ fn render_daily_energy_compact(f: &mut Frame, app: &AppState, area: Rect) {
             f.render_widget(label_text, label_area);
         }
 
-        // Render value with bright color
+        // Render value with bright color, or a faint N/A.
         if value_width > 0 {
             let value_area = Rect::new(inner.x + label_width + 1, y, value_width, bar_height);
-            let value_text = Paragraph::new(value_str).style(theme::value());
-            f.render_widget(value_text, value_area);
+            let style = if *available {
+                theme::value()
+            } else {
+                theme::faint()
+            };
+            f.render_widget(Paragraph::new(value_str).style(style), value_area);
         }
 
-        // Render percentage in dimmed color. A non-finite percentage (bad
-        // max_daily_energy) renders as the redaction, never "inf%"/"NaN%".
+        // Percentage in dimmed color; blank when there is no reading, and a
+        // non-finite percentage (bad max_daily_energy) is never "inf%".
         if pct_width > 0 {
             let pct_area = Rect::new(
                 inner.x + label_width + value_width + 2,
@@ -1285,7 +1405,7 @@ fn render_daily_energy_compact(f: &mut Frame, app: &AppState, area: Rect) {
             let pct_str = if *available && percentage.is_finite() {
                 format!("{:>5.0}%", percentage)
             } else {
-                REDACTED.to_string()
+                String::new()
             };
             let pct_text = Paragraph::new(pct_str).style(theme::faint());
             f.render_widget(pct_text, pct_area);
@@ -1334,205 +1454,203 @@ fn render_daily_energy_compact(f: &mut Frame, app: &AppState, area: Rect) {
     }
 }
 
-fn render_summary_stats(f: &mut Frame, app: &AppState, area: Rect) {
+fn summary_groups(app: &AppState) -> Vec<Vec<SummaryRow>> {
     let latest = app.history.back();
+    let e = &app.config.home_assistant.entities;
 
-    // Get values and availability
-    let total_pv_gen = latest.map(|d| d.total_pv_generation).unwrap_or(0.0);
-    let total_pv_gen_available = latest
-        .map(|d| d.available.total_pv_generation)
-        .unwrap_or(false);
-
-    let all_time_energy_peak = latest.map(|d| d.all_time_energy_usage_peak).unwrap_or(0.0);
-    let all_time_energy_peak_available = latest
-        .map(|d| d.available.all_time_energy_usage_peak)
-        .unwrap_or(false);
-    let all_time_energy_peak_date_available = latest
-        .map(|d| d.available.all_time_energy_usage_peak_date)
-        .unwrap_or(false);
-
-    let all_time_load_peak = latest.map(|d| d.all_time_load_peak).unwrap_or(0.0);
-    let all_time_load_peak_available = latest
-        .map(|d| d.available.all_time_load_peak)
-        .unwrap_or(false);
-
-    let all_time_pv_power_peak = latest.map(|d| d.all_time_pv_power_peak).unwrap_or(0.0);
-    let all_time_pv_power_peak_available = latest
-        .map(|d| d.available.all_time_pv_power_peak)
-        .unwrap_or(false);
-    let all_time_pv_power_peak_date_available = latest
-        .map(|d| d.available.all_time_pv_power_peak_date)
-        .unwrap_or(false);
-
-    let all_time_pv_yield_peak = latest.map(|d| d.all_time_pv_yield_peak).unwrap_or(0.0);
-    let all_time_pv_yield_peak_available = latest
-        .map(|d| d.available.all_time_pv_yield_peak)
-        .unwrap_or(false);
-    let all_time_pv_yield_peak_date_available = latest
-        .map(|d| d.available.all_time_pv_yield_peak_date)
-        .unwrap_or(false);
-
-    let daily_pv_power_peak = latest.map(|d| d.daily_pv_power_peak).unwrap_or(0.0);
-    let daily_pv_power_peak_available = latest
-        .map(|d| d.available.daily_pv_power_peak)
-        .unwrap_or(false);
-    let daily_pv_power_peak_date_available = latest
-        .map(|d| d.available.daily_pv_power_peak_date)
-        .unwrap_or(false);
-
-    let load_ratio = latest.map(|d| d.load_ratio).unwrap_or(0.0);
-    let night_consume = latest.map(|d| d.night_consume).unwrap_or(0.0);
-    let night_consume_available = latest.map(|d| d.available.night_consume).unwrap_or(false);
-
-    let pv_forecast_remain = latest.map(|d| d.pv_forecast_remain).unwrap_or(0.0);
-    let pv_forecast_remain_available = latest
-        .map(|d| d.available.pv_forecast_remain)
-        .unwrap_or(false);
-    let pv_forecast_today = latest.map(|d| d.pv_forecast_today).unwrap_or(0.0);
-    let pv_forecast_today_available = latest
-        .map(|d| d.available.pv_forecast_today)
-        .unwrap_or(false);
-
-    let load_energy_yesterday = latest.map(|d| d.load_energy_yesterday).unwrap_or(0.0);
-    let load_energy_yesterday_available = latest
-        .map(|d| d.available.load_energy_yesterday)
-        .unwrap_or(false);
-    let load_energy_total = latest.map(|d| d.load_energy_total).unwrap_or(0.0);
-    let load_energy_total_available = latest
-        .map(|d| d.available.load_energy_total)
-        .unwrap_or(false);
-
-    let day_consume = latest.map(|d| d.day_consume).unwrap_or(0.0);
-    let day_consume_available = latest.map(|d| d.available.day_consume).unwrap_or(false);
-
-    // Format all strings beforehand to avoid lifetime issues. Peak dates are
-    // shown only in their dedicated rows below, never appended to the value.
-    let total_pv_str = fmt_opt(total_pv_gen_available, || {
-        format!("{:.2} kWh", total_pv_gen)
-    });
-    let energy_peak_str = fmt_opt(all_time_energy_peak_available, || {
-        format!("{:.2} kWh", all_time_energy_peak)
-    });
-    let load_peak_str = fmt_opt(all_time_load_peak_available, || {
-        format!("{:.2} kW", all_time_load_peak / 1000.0)
-    });
-    let pv_power_peak_str = fmt_opt(all_time_pv_power_peak_available, || {
-        format!("{:.2} kW", all_time_pv_power_peak / 1000.0)
-    });
-    let pv_yield_peak_str = fmt_opt(all_time_pv_yield_peak_available, || {
-        format!("{:.2} kWh", all_time_pv_yield_peak)
-    });
-    let daily_pv_peak_str = fmt_opt(daily_pv_power_peak_available, || {
-        format!("{:.2} kW", daily_pv_power_peak / 1000.0)
-    });
-
-    let load_ratio_str = match latest.map(|d| d.holds.load) {
-        None | Some(Hold::Expired) => REDACTED.to_string(),
-        Some(_) => format!("{:.1}%", load_ratio),
+    // A value row: shown when its value or date entity is configured.
+    type Num = fn(&PowerData) -> (f64, bool);
+    type Date = fn(&PowerData) -> (String, bool);
+    let row = |label: &'static str,
+               id: &Option<String>,
+               date_id: Option<&Option<String>>,
+               get: Num,
+               date: Option<Date>,
+               fmt: fn(f64) -> String|
+     -> Option<SummaryRow> {
+        let date_set = date_id.is_some_and(set);
+        if !set(id) && !date_set {
+            return None;
+        }
+        let value = if set(id) {
+            match latest.map(get) {
+                None => "--".to_string(),
+                Some((v, true)) => fmt(v),
+                Some((_, false)) => NA.to_string(),
+            }
+        } else {
+            String::new()
+        };
+        let extra = match (date_set, latest, date) {
+            (true, Some(d), Some(get_date)) => match get_date(d) {
+                (s, true) => s,
+                (_, false) => NA.to_string(),
+            },
+            _ => String::new(),
+        };
+        Some((label, value, extra))
     };
+    let kwh = |v: f64| format!("{:.2} kWh", v);
+    let kw = |w: f64| format!("{:.2} kW", w / 1000.0);
 
-    // Calculate day/night consumption with ratios
-    let total_day_night = day_consume + night_consume;
-    let day_ratio = if total_day_night > 0.0 {
-        (day_consume / total_day_night) * 100.0
-    } else {
-        0.0
-    };
-    let night_ratio = if total_day_night > 0.0 {
-        (night_consume / total_day_night) * 100.0
-    } else {
-        0.0
-    };
-    // Both halves are needed; one alone would print a fake 0 and 100/0 (Z4).
-    let day_night_ok = day_consume_available && night_consume_available;
-    let day_night_consume_str = fmt_opt(day_night_ok, || {
-        format!("{:.1}/{:.1} kWh", day_consume, night_consume)
-    });
-    let day_night_pct_str = if day_night_ok {
-        format!("{:.0}% / {:.0}%", day_ratio, night_ratio)
-    } else {
-        String::new()
-    };
-
-    let pv_forecast_today_str = fmt_opt(pv_forecast_today_available, || {
-        format!("{:.2} kWh", pv_forecast_today)
-    });
-    let pv_forecast_remain_str = fmt_opt(pv_forecast_remain_available, || {
-        format!("{:.2} kWh", pv_forecast_remain)
-    });
-    let load_energy_yesterday_str = fmt_opt(load_energy_yesterday_available, || {
-        format!("{:.2} kWh", load_energy_yesterday)
-    });
-    let load_energy_total_str = fmt_opt(load_energy_total_available, || {
-        format!("{:.2} kWh", load_energy_total)
-    });
-
-    // Peak dates for the dedicated date rows.
-    let pv_power_peak_date_str = if all_time_pv_power_peak_date_available {
-        latest
-            .map(|d| d.all_time_pv_power_peak_date.clone())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let pv_yield_peak_date_str = if all_time_pv_yield_peak_date_available {
-        latest
-            .map(|d| d.all_time_pv_yield_peak_date.clone())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let daily_pv_power_peak_date_str = if daily_pv_power_peak_date_available {
-        latest
-            .map(|d| d.daily_pv_power_peak_date.clone())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let energy_peak_date_str = if all_time_energy_peak_date_available {
-        latest
-            .map(|d| d.all_time_energy_usage_peak_date.clone())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-
-    // One row per figure; a peak's date sits beside its value, so the card
-    // needs 12 rows instead of 21 (X3). Section rules are kept only when
-    // there is room, and rows that do not fit end in a "+N more" line.
-    let groups: [&[(&str, &str, &str)]; 5] = [
-        &[
-            ("Total PV Generated", &total_pv_str, ""),
-            (
-                "PV Peak, All-Time",
-                &pv_power_peak_str,
-                &pv_power_peak_date_str,
-            ),
-            ("PV Yield Peak", &pv_yield_peak_str, &pv_yield_peak_date_str),
-            (
-                "PV Peak, Today",
-                &daily_pv_peak_str,
-                &daily_pv_power_peak_date_str,
-            ),
-        ],
-        &[
-            ("Load Peak, All-Time", &load_peak_str, ""),
-            ("Load Ratio", &load_ratio_str, ""),
-            ("Yesterday Load", &load_energy_yesterday_str, ""),
-            ("Total Load", &load_energy_total_str, ""),
-        ],
-        &[("Energy Peak", &energy_peak_str, &energy_peak_date_str)],
-        &[("Day/Night Use", &day_night_consume_str, &day_night_pct_str)],
-        &[
-            ("PV Forecast Today", &pv_forecast_today_str, ""),
-            ("PV Forecast Left", &pv_forecast_remain_str, ""),
-        ],
+    let pv = [
+        row(
+            "Total PV Generated",
+            &e.total_pv_generation,
+            None,
+            |d| (d.total_pv_generation, d.available.total_pv_generation),
+            None,
+            kwh,
+        ),
+        row(
+            "PV Peak, All-Time",
+            &e.all_time_pv_power_peak,
+            Some(&e.all_time_pv_power_peak_date),
+            |d| (d.all_time_pv_power_peak, d.available.all_time_pv_power_peak),
+            Some(|d| {
+                (
+                    d.all_time_pv_power_peak_date.clone(),
+                    d.available.all_time_pv_power_peak_date,
+                )
+            }),
+            kw,
+        ),
+        row(
+            "PV Yield Peak",
+            &e.all_time_pv_yield_peak,
+            Some(&e.all_time_pv_yield_peak_date),
+            |d| (d.all_time_pv_yield_peak, d.available.all_time_pv_yield_peak),
+            Some(|d| {
+                (
+                    d.all_time_pv_yield_peak_date.clone(),
+                    d.available.all_time_pv_yield_peak_date,
+                )
+            }),
+            kwh,
+        ),
+        row(
+            "PV Peak, Today",
+            &e.daily_pv_power_peak,
+            Some(&e.daily_pv_power_peak_date),
+            |d| (d.daily_pv_power_peak, d.available.daily_pv_power_peak),
+            Some(|d| {
+                (
+                    d.daily_pv_power_peak_date.clone(),
+                    d.available.daily_pv_power_peak_date,
+                )
+            }),
+            kw,
+        ),
     ];
-    let inner_rows = area.height.saturating_sub(2) as usize;
-    let rows = summary_rows(&groups, inner_rows);
 
+    // Load ratio comes from the required load sensor, so it is always shown.
+    let load_ratio = match latest.map(|d| (d.load_ratio, d.holds.load)) {
+        None => "--".to_string(),
+        Some((_, Hold::Expired)) => NA.to_string(),
+        Some((r, _)) => format!("{:.1}%", r),
+    };
+    let load = [
+        row(
+            "Load Peak, All-Time",
+            &e.all_time_load_peak,
+            None,
+            |d| (d.all_time_load_peak, d.available.all_time_load_peak),
+            None,
+            kw,
+        ),
+        Some(("Load Ratio", load_ratio, String::new())),
+        row(
+            "Yesterday Load",
+            &e.load_energy_yesterday,
+            None,
+            |d| (d.load_energy_yesterday, d.available.load_energy_yesterday),
+            None,
+            kwh,
+        ),
+        row(
+            "Total Load",
+            &e.load_energy_total,
+            None,
+            |d| (d.load_energy_total, d.available.load_energy_total),
+            None,
+            kwh,
+        ),
+    ];
+
+    let energy = [row(
+        "Energy Peak",
+        &e.all_time_energy_usage_peak,
+        Some(&e.all_time_energy_usage_peak_date),
+        |d| {
+            (
+                d.all_time_energy_usage_peak,
+                d.available.all_time_energy_usage_peak,
+            )
+        },
+        Some(|d| {
+            (
+                d.all_time_energy_usage_peak_date.clone(),
+                d.available.all_time_energy_usage_peak_date,
+            )
+        }),
+        kwh,
+    )];
+
+    // Day/night needs both halves; one alone would print a fake 0 and
+    // 100/0 (Z4), so it is N/A unless both are usable.
+    let day_night = if set(&e.day_consume) || set(&e.night_consume) {
+        let (value, extra) = match latest {
+            None => ("--".to_string(), String::new()),
+            Some(d) if d.available.day_consume && d.available.night_consume => {
+                let total = d.day_consume + d.night_consume;
+                let pct = |v: f64| if total > 0.0 { v / total * 100.0 } else { 0.0 };
+                (
+                    format!("{:.1}/{:.1} kWh", d.day_consume, d.night_consume),
+                    format!("{:.0}% / {:.0}%", pct(d.day_consume), pct(d.night_consume)),
+                )
+            }
+            Some(_) => (NA.to_string(), String::new()),
+        };
+        Some(("Day/Night Use", value, extra))
+    } else {
+        None
+    };
+
+    let forecast = [
+        row(
+            "PV Forecast Today",
+            &e.pv_forecast_today,
+            None,
+            |d| (d.pv_forecast_today, d.available.pv_forecast_today),
+            None,
+            kwh,
+        ),
+        row(
+            "PV Forecast Left",
+            &e.pv_forecast_remain,
+            None,
+            |d| (d.pv_forecast_remain, d.available.pv_forecast_remain),
+            None,
+            kwh,
+        ),
+    ];
+
+    [
+        pv.into_iter().flatten().collect::<Vec<_>>(),
+        load.into_iter().flatten().collect(),
+        energy.into_iter().flatten().collect(),
+        day_night.into_iter().collect(),
+        forecast.into_iter().flatten().collect(),
+    ]
+    .into_iter()
+    .filter(|g| !g.is_empty())
+    .collect()
+}
+
+fn render_summary_stats(f: &mut Frame, groups: &[Vec<SummaryRow>], area: Rect) {
+    let inner_rows = area.height.saturating_sub(2) as usize;
     let table = Table::new(
-        rows,
+        summary_rows(groups, inner_rows),
         &[
             Constraint::Length(20),
             Constraint::Length(13),
@@ -1554,7 +1672,7 @@ fn render_summary_stats(f: &mut Frame, app: &AppState, area: Rect) {
 
 /// Lay out summary groups into at most `max_rows` rows: rules between
 /// groups only if everything still fits, otherwise a final "+N more" row.
-fn summary_rows<'a>(groups: &[&[(&'a str, &'a str, &'a str)]], max_rows: usize) -> Vec<Row<'a>> {
+fn summary_rows(groups: &[Vec<SummaryRow>], max_rows: usize) -> Vec<Row<'static>> {
     let data: usize = groups.iter().map(|g| g.len()).sum();
     let with_rules = data + groups.len().saturating_sub(1) <= max_rows;
     let mut rows = Vec::new();
@@ -1563,20 +1681,21 @@ fn summary_rows<'a>(groups: &[&[(&'a str, &'a str, &'a str)]], max_rows: usize) 
             rows.push(divider_row());
         }
         for (label, value, extra) in group.iter() {
+            let style = if value == NA {
+                theme::faint()
+            } else {
+                theme::value()
+            };
             rows.push(Row::new(vec![
                 Span::styled(*label, theme::label()),
-                Span::styled(*value, theme::value()),
-                Span::styled(*extra, theme::dim()),
+                Span::styled(value.clone(), style),
+                Span::styled(extra.clone(), theme::dim()),
             ]));
         }
     }
     if rows.len() > max_rows {
         let keep = max_rows.saturating_sub(1);
-        let hidden = groups
-            .iter()
-            .flat_map(|g| g.iter())
-            .count()
-            .saturating_sub(keep);
+        let hidden = data.saturating_sub(keep);
         rows.truncate(keep);
         if max_rows > 0 {
             rows.push(Row::new(vec![format!("+{hidden} more rows")]).style(theme::dim()));
@@ -1586,12 +1705,12 @@ fn summary_rows<'a>(groups: &[&[(&'a str, &'a str, &'a str)]], max_rows: usize) 
 }
 
 /// Display text for a required sensor's power: "--" before any data,
-/// "******" once expired, and a "(held)" marker while a last-good value is
+/// "N/A" once expired, and a "(held)" marker while a last-good value is
 /// shown in place of a missing reading (Z6).
 fn required_kw(latest: Option<&PowerData>, get: fn(&PowerData) -> (f64, Hold)) -> String {
     match latest.map(get) {
         None => "--".to_string(),
-        Some((_, Hold::Expired)) => REDACTED.to_string(),
+        Some((_, Hold::Expired)) => NA.to_string(),
         Some((w, Hold::Held { .. })) => format!("{:.2} kW (held)", w / 1000.0),
         Some((w, Hold::Live)) => format!("{:.2} kW", w / 1000.0),
     }
@@ -2101,7 +2220,21 @@ mod golden_tests {
         skip: &[&str],
         history_duration: Option<&str>,
     ) -> (AppState, Instant) {
-        let mut config = crate::config::example_config();
+        app_with_unset(base, points, step, skip, history_duration, &[])
+    }
+
+    /// Like `app_with`, but the config leaves out the `unset` entity keys
+    /// (HA still reports them, so only the config decides what is shown).
+    fn app_with_unset(
+        base: Instant,
+        points: u32,
+        step: Duration,
+        skip: &[&str],
+        history_duration: Option<&str>,
+        unset: &[&str],
+    ) -> (AppState, Instant) {
+        let full = crate::config::example_config();
+        let mut config = crate::config::example_config_without(unset);
         if let Some(h) = history_duration {
             config.home_assistant.history_duration = Some(h.to_string());
         }
@@ -2110,7 +2243,7 @@ mod golden_tests {
         let mut last = base;
         for i in 0..points {
             last = base + step * i;
-            let mut map = states(&app.config, skip);
+            let mut map = states(&full, skip);
             // Gentle synthetic ramp so the chart lines are not all flat.
             if let Some(s) = map.get_mut(&app.config.home_assistant.entities.solar_production) {
                 s.state = (5200 + 20 * i).to_string();
@@ -2208,8 +2341,7 @@ mod golden_tests {
         assert_golden("too_small_80x24", &frame_text(&app, now, 80, 24));
     }
 
-    /// Foreground colors of every redacted value ("******") shown in a
-    /// system-status card at 160x60.
+    /// Foreground colors of every "N/A" shown at 160x60.
     fn redacted_fgs(app: &AppState, now: Instant) -> Vec<ratatui::style::Color> {
         let (w, h) = (160usize, 60usize);
         let mut terminal = Terminal::new(TestBackend::new(w as u16, h as u16)).unwrap();
@@ -2219,8 +2351,8 @@ mod golden_tests {
         for y in 0..h {
             let row = &buf.content[y * w..(y + 1) * w];
             let text: Vec<&str> = row.iter().map(|c| c.symbol()).collect();
-            for x in 0..w.saturating_sub(6) {
-                if text[x..x + 6].iter().all(|s| *s == "*") {
+            for x in 0..w.saturating_sub(3) {
+                if text[x..x + 3] == ["N", "/", "A"] {
                     out.push(row[x].fg);
                 }
             }
@@ -2309,8 +2441,94 @@ mod golden_tests {
 
         let (app, now) = solar_missing_for(61);
         let text = frame_text(&app, now, 160, 60);
-        assert!(solar_row(&text).contains("******"), "{text}");
+        assert!(solar_row(&text).contains("N/A"), "{text}");
         assert!(!text.contains("(held)"), "{text}");
+    }
+
+    /// Every optional key: unset all of them for a required-only config.
+    const OPTIONAL: &[&str] = &[
+        "load_current",
+        "load_power_factor",
+        "essential_power",
+        "battery_power",
+        "battery_voltage",
+        "battery_soc",
+        "battery_temp",
+        "battery_current",
+        "inverter_temp",
+        "inverter_voltage",
+        "inverter_status",
+        "inverter_frequency",
+        "dc_transformer_temp",
+        "radiator_temp",
+        "grid_voltage",
+        "grid_ct_power",
+        "grid_power_factor",
+        "day_battery_charge",
+        "day_battery_discharge",
+        "day_grid_import",
+        "day_grid_export",
+        "day_load_energy",
+        "day_pv_energy",
+        "total_pv_generation",
+        "remaining_solar",
+        "all_time_energy_usage_peak",
+        "all_time_energy_usage_peak_date",
+        "all_time_load_peak",
+        "all_time_pv_power_peak",
+        "all_time_pv_power_peak_date",
+        "all_time_pv_yield_peak",
+        "all_time_pv_yield_peak_date",
+        "daily_pv_power_peak",
+        "daily_pv_power_peak_date",
+        "night_consume",
+        "day_consume",
+        "load_energy_yesterday",
+        "load_energy_total",
+        "pv_forecast_remain",
+        "pv_forecast_today",
+    ];
+
+    // Unset sensors are hidden: rows, whole cards, the SOC gauge and the
+    // battery chart line. Configured but missing ones show N/A.
+    #[test]
+    fn unset_sensors_are_hidden_and_missing_ones_show_na() {
+        let (app, now) = app_with_unset(
+            Instant::now(),
+            24,
+            Duration::from_secs(5),
+            &[],
+            None,
+            BATTERY,
+        );
+        let text = frame_text(&app, now, 160, 60);
+        for gone in ["ESS SOC", "BATTERY", "Battery Power", "━ Battery", "N/A"] {
+            assert!(!text.contains(gone), "{gone} still shown\n{text}");
+        }
+        assert!(app.missing_entities.is_empty());
+
+        let (app, now) = app_with(Instant::now(), 24, Duration::from_secs(5), BATTERY, None);
+        let text = frame_text(&app, now, 160, 60);
+        for shown in ["ESS SOC", "BATTERY", "Battery Power", "N/A"] {
+            assert!(text.contains(shown), "{shown} missing\n{text}");
+        }
+        assert_eq!(app.missing_entities.len(), BATTERY.len());
+    }
+
+    // A required-only config: two gauges, the realtime and load cards, and
+    // a chart that gets the rest of the screen.
+    #[test]
+    fn golden_required_only() {
+        let (app, now) = app_with_unset(
+            Instant::now(),
+            24,
+            Duration::from_secs(5),
+            &[],
+            None,
+            OPTIONAL,
+        );
+        assert!(app.missing_entities.is_empty());
+        assert_golden("required_only_120x40", &frame_text(&app, now, 120, 40));
     }
 
     // R5: the popup says what will actually happen for each error kind.

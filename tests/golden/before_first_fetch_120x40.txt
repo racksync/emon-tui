@@ -6,26 +6,26 @@
  │                ☀️  --                ││                🏠  --                ││                🔋  --                 │
  ╰─────────────────────────────────────╯╰─────────────────────────────────────╯╰──────────────────────────────────────╯
  ╭ DAILY ENERGY TOTALS ────────────────────────────────────╮╭ REALTIME POWER ─────────────────────────────────────────╮
- │     PV Generation │ ******        ******                ││  Solar Production  --                         —         │
- │  Load Consumption │ ******        ******                ││  Load Consumption  --                         —         │
- │    Battery Charge │ ******        ******                ││  Grid Import       --                         —         │
- │ Battery Discharge │ ******        ******                ││  Grid Export       --                         —         │
- │       Grid Import │ ******        ******                ││  Battery Power     ******                     —         │
- │       Grid Export │ ******        ******                ││                                                         │
+ │     PV Generation │ --                                  ││  Solar Production  --                         —         │
+ │  Load Consumption │ --                                  ││  Load Consumption  --                         —         │
+ │    Battery Charge │ --                                  ││  Grid Import       --                         —         │
+ │ Battery Discharge │ --                                  ││  Grid Export       --                         —         │
+ │       Grid Import │ --                                  ││  Battery Power     --                         —         │
+ │       Grid Export │ --                                  ││                                                         │
  ╰─────────────────────────────────────────────────────────╯╰─────────────────────────────────────────────────────────╯
  ╭  SUMMARY & STATISTICS  ─────────────────────────────────╮╭ BATTERY ───────────────────╮╭ LOAD ─────────────────────╮
- │ Total PV Generated   ******                             ││  SOC            ******     ││  Power           --       │
- │ PV Peak, All-Time    ******                             ││  Voltage        ******     ││  Voltage         ******   │
- │ PV Yield Peak        ******                             ││  Current        ******     ││  Current         ******   │
- │ PV Peak, Today       ******                             ││  Temperature    ******     ││  Power Factor    ******   │
- │ Load Peak, All-Time  ******                             ││                            ││                           │
- │ Load Ratio           ******                             │╰────────────────────────────╯╰───────────────────────────╯
- │ Yesterday Load       ******                             │╭ GRID ──────────────────────╮╭ INVERTER ─────────────────╮
- │ Total Load           ******                             ││  Voltage         ******    ││  Status         ******    │
- │ Energy Peak          ******                             ││  Frequency       ******    ││  Temperature    ******    │
- │ Day/Night Use        ******                             ││  Power Factor    ******    ││  AC Temp        ******    │
- │ +2 more rows                                            ││                            ││  DC Combiner    ******    │
- ╰─────────────────────────────────────────────────────────╯╰────────────────────────────╯╰───────────────────────────╯
+ │ Total PV Generated   --                                 ││  SOC            --         ││  Power           --       │
+ │ PV Peak, All-Time    --                                 ││  Voltage        --         ││  Voltage         --       │
+ │ PV Yield Peak        --                                 ││  Current        --         ││  Current         --       │
+ │ PV Peak, Today       --                                 ││  Temperature    --         ││  Power Factor    --       │
+ │ Load Peak, All-Time  --                                 │╰────────────────────────────╯╰───────────────────────────╯
+ │ Load Ratio           --                                 │╭ GRID ──────────────────────╮╭ INVERTER ─────────────────╮
+ │ Yesterday Load       --                                 ││  Voltage         --        ││  Status         --        │
+ │ Total Load           --                                 ││  Frequency       --        ││  Temperature    --        │
+ │ Energy Peak          --                                 ││  Power Factor    --        ││  AC Temp        --        │
+ │ Day/Night Use        --                                 ││                            ││  DC Combiner    --        │
+ │ +2 more rows                                            │╰────────────────────────────╯╰───────────────────────────╯
+ ╰─────────────────────────────────────────────────────────╯
  ╭ POWER HISTORY (120s) ──────────────────────────────────────────────────────────────────────────────────────────────╮
  │20│Power (kW)                                                                                                       │
  │  │                                                                                                                 │

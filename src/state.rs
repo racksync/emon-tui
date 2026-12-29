@@ -38,9 +38,6 @@ pub struct EntityAvailability {
     pub inverter_temp: bool,
     pub inverter_voltage: bool,
     pub inverter_frequency: bool,
-    // Configured but not read by the UI (inverter status shown from PowerData directly).
-    // Fetched and configurable but not displayed yet (planned for P2 pages).
-    #[allow(dead_code)]
     pub inverter_status: bool,
     pub grid_voltage: bool,
     // Configured but not read by the UI.
@@ -87,7 +84,7 @@ impl EntityAvailability {
     /// Availability as actually observed in a fetched state map: an entity is
     /// available only if it is configured, present in the map, and its state
     /// is not an invalid marker ("unknown", "unavailable", ...). A broken
-    /// sensor therefore redacts to "******" in the UI instead of rendering a
+    /// sensor therefore shows "N/A" in the UI instead of rendering a
     /// fake live 0.0.
     fn from_states(states: &HashMap<String, EntityState>, e: &Entities) -> Self {
         let ok: HashMap<&str, bool> = optional_sensors(e)
@@ -579,7 +576,7 @@ pub fn spawn_fetch_loop<S: StateSource>(
 /// `prev` is the previous successful snapshot: the four required sensors hold
 /// their last-known-good value when missing or reporting an invalid state
 /// (0.0 only when there is no previous value). Optional sensors resolve to
-/// 0.0/empty and are flagged unavailable, which the UI redacts to "******".
+/// 0.0/empty and are flagged unavailable, which the UI shows as "N/A".
 async fn fetch_power_data<S: StateSource>(
     source: &S,
     config: &Config,
@@ -767,7 +764,7 @@ pub(crate) fn reading<'a>(
     id: Option<&str>,
     kind: Kind,
 ) -> Option<Value<'a>> {
-    let entity = states.get(id.filter(|i| !i.trim().is_empty())?)?;
+    let entity = states.get(id.filter(|i| !i.trim().is_empty())?)?; // same rule as entity_set
     let state = entity.state.as_str();
     if is_invalid_state(state) {
         return None;
@@ -917,7 +914,7 @@ pub(crate) fn snapshot_from_states(
         sensors
             .iter()
             .filter(|(key, id, _)| {
-                id.is_some_and(|i| !i.trim().is_empty()) && values[key].is_none()
+                crate::config::entity_set(&id.map(str::to_string)) && values[key].is_none()
             })
             .filter_map(|(_, id, _)| id.map(str::to_string)),
     )
