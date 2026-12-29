@@ -18,14 +18,14 @@
  │ PV Peak, All-Time    17.60 kW      2026-04-02 12:10     ││  Voltage        52.4 V     ││  Voltage         230.5 V  │
  │ PV Yield Peak        72.50 kWh     2026-04-02           ││  Current        40.2 A     ││  Current         7.5 A    │
  │ PV Peak, Today       13.20 kW      2026-01-14 11:05     ││  Temperature    31.5 °C    ││  Power Factor    0.93     │
- │ Load Peak, All-Time  9.80 kW                            ││                            ││                           │
- │ Load Ratio           10.0%                              │╰────────────────────────────╯╰───────────────────────────╯
- │ Yesterday Load       14.25 kWh                          │╭ GRID ──────────────────────╮╭ INVERTER ─────────────────╮
- │ Total Load           2345.50 kWh                        ││  Voltage         229.5 V   ││  Status         Normal    │
- │ Energy Peak          45.50 kWh     2026-06-15 11:30     ││  Frequency       50.0 Hz   ││  Temperature    38.5 °C   │
- │ Day/Night Use        8.0/4.5 kWh   64% / 36%            ││  Power Factor    0.98      ││  AC Temp        36.5 °C   │
- │ +2 more rows                                            ││                            ││  DC Combiner    33.5 °C   │
- ╰─────────────────────────────────────────────────────────╯╰────────────────────────────╯╰───────────────────────────╯
+ │ Load Peak, All-Time  9.80 kW                            │╰────────────────────────────╯╰───────────────────────────╯
+ │ Load Ratio           10.0%                              │╭ GRID ──────────────────────╮╭ INVERTER ─────────────────╮
+ │ Yesterday Load       14.25 kWh                          ││  Voltage         229.5 V   ││  Status         Normal    │
+ │ Total Load           2345.50 kWh                        ││  Frequency       50.0 Hz   ││  Temperature    38.5 °C   │
+ │ Energy Peak          45.50 kWh     2026-06-15 11:30     ││  Power Factor    0.98      ││  AC Temp        36.5 °C   │
+ │ Day/Night Use        8.0/4.5 kWh   64% / 36%            ││                            ││  DC Combiner    33.5 °C   │
+ │ +2 more rows                                            │╰────────────────────────────╯╰───────────────────────────╯
+ ╰─────────────────────────────────────────────────────────╯
  ╭ POWER HISTORY (1min) ──────────────────────────────────────────────────────────────────────────────────────────────╮
  │20│Power (kW)                                                                                                       │
  │  │                                                                                                                 │

@@ -16,6 +16,9 @@ max_daily_energy = 100.0               # Maximum expected daily energy in kWh fo
 fetch_interval_seconds = 5               # Data fetch interval in seconds (0 = realtime ~100ms, default: 5)
 
 [home_assistant.entities]
+# The four sensors in the first group are required. Every other sensor is
+# optional: delete its line (or set it to "") if you do not have it, and
+# emon hides it. A sensor that is listed but has no usable value shows N/A.
 
 # ========================================
 # CORE POWER SENSORS (Required)

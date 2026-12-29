@@ -133,12 +133,14 @@ emon -h
 
 **Terminal size:** emon refuses to draw below 60×25 (so a default 80×24 terminal is too small). About 120×45 shows everything; at 120×40 the Summary & Statistics card shows 10 of 12 rows and ends with `+N more rows`.
 
-**Units:** power sensors may report W, kW or MW and energy sensors Wh, kWh or MWh (from the sensor's `unit_of_measurement`); emon converts them. A sensor whose unit does not fit its key (for example a kWh sensor under a power key), or whose state is not a number, shows `******` and is counted as unavailable.
+**Units:** power sensors may report W, kW or MW and energy sensors Wh, kWh or MWh (from the sensor's `unit_of_measurement`); emon converts them. A sensor whose unit does not fit its key (for example a kWh sensor under a power key), or whose state is not a number, shows `N/A` and is counted as unavailable.
 
 **Status indicators:**
-- `(held)` next to a solar, load or grid value: that required sensor is missing right now and its last good reading is shown. After `max(3 × fetch interval, 60 s)` it is replaced by `******`.
-- `******`: the sensor is not configured, missing, or reporting `unknown`/`unavailable`.
+- `(held)` next to a solar, load or grid value: that required sensor is missing right now and its last good reading is shown. After `max(3 × fetch interval, 60 s)` it is replaced by `N/A`.
+- `N/A`: the sensor is configured but missing, reporting `unknown`/`unavailable`, not a number, or in a unit that does not fit.
 - `--`: no data has arrived yet.
+
+**Only what you configure is shown:** an optional sensor whose key is removed from the config (or set to `""`) is hidden, not shown as `N/A`. A card with nothing configured is hidden too (for example no battery sensors means no BATTERY card, no SOC gauge and no battery line in the chart), and the tables shrink so the chart gets the room. The 4 required sensors are always shown. If you copied the whole example config, delete the lines for sensors you do not have, or they will show `N/A`.
 
 ---
 
