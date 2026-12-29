@@ -30,7 +30,7 @@
 - **Grid monitoring** - voltage, frequency, power factor
 - **Daily energy tracking** - charge, discharge, import, export
 - **Trend indicators** (Rising, Falling, Stable)
-- **Configurable update interval** (realtime ~100ms or 1-10s)
+- **Configurable update interval** (realtime ~100ms or any interval in seconds)
 - **macOS native** - Intel and Apple Silicon
 
 ---
@@ -77,6 +77,8 @@ max_daily_energy = 100.0           # Max daily energy for charts
 fetch_interval_seconds = 5         # Update interval (0 = realtime)
 ```
 
+`fetch_interval_seconds` accepts any positive number of seconds; `0` enables realtime mode (~100ms). Note that realtime mode polls the full `/api/states` endpoint about 10 times per second, which can be heavy on large Home Assistant instances.
+
 ### Sensor Entities
 
 ```toml
@@ -88,7 +90,7 @@ grid_export = "sensor.grid_export"
 load_consumption = "sensor.load_consumption"
 
 # Optional: Battery, Inverter, Grid, Daily Energy, Statistics...
-# See config.toml.example for all 62 sensors
+# See config.toml.example for all 44 sensors
 ```
 
 ### Getting your Home Assistant Token
@@ -112,15 +114,35 @@ emon -v
 # Custom config
 emon -c /path/to/config.toml
 
+# Try the UI with synthetic data (no Home Assistant, config or token needed)
+emon --demo
+
 # Help
 emon -h
 ```
 
-**Controls:** Press `q` to quit
+**Controls:**
+
+| Key | Action |
+|-----|--------|
+| `q` / `Esc` / `Ctrl+C` | Quit |
+| `Space` / `p` | Pause / resume polling |
+| `r` | Manual refresh (works while paused) |
+| `?` | Toggle help overlay |
+| Any key | Dismiss error popup |
+
+**Terminal size:** emon refuses to draw below 60×25 (so a default 80×24 terminal is too small). About 120×45 shows everything; at 120×40 the Summary & Statistics card shows 10 of 12 rows and ends with `+N more rows`.
+
+**Units:** power sensors may report W, kW or MW and energy sensors Wh, kWh or MWh (from the sensor's `unit_of_measurement`); emon converts them. A sensor whose unit does not fit its key (for example a kWh sensor under a power key), or whose state is not a number, shows `******` and is counted as unavailable.
+
+**Status indicators:**
+- `(held)` next to a solar, load or grid value: that required sensor is missing right now and its last good reading is shown. After `max(3 × fetch interval, 60 s)` it is replaced by `******`.
+- `******`: the sensor is not configured, missing, or reporting `unknown`/`unavailable`.
+- `--`: no data has arrived yet.
 
 ---
 
-## Supported Sensors (62)
+## Supported Sensors (44)
 
 ### Core Power (required)
 - Solar production • Grid import/export • Load consumption
@@ -144,9 +166,10 @@ emon -h
 
 ## Color Coding
 
+**Battery SOC** uses a continuous rainbow gradient — red at 0% shifting through orange, yellow, green, and cyan to blue at 100%.
+
 | Metric | Green | Yellow | Red |
 |--------|-------|--------|-----|
-| **Battery SOC** | >70% | 30-70% | <30% |
 | **Voltage** | ≥220V (White) | 210-220V | <210V |
 | **Temperature** | <35°C (White) | ≥35°C | - |
 | **Current** | <80A (White) | 80-100A | ≥100A |
@@ -162,8 +185,17 @@ emon -h
 
 **Connection issues?**
 - Verify Home Assistant URL is accessible
-- Check token is valid and not expired
 - Ensure Home Assistant is running
+- Network errors are retried automatically with backoff up to 30 s
+
+**Config error at startup?**
+- emon rejects keys it does not know (usually a typo), empty required entity ids, and URLs with a user name, password, query or fragment. The message names the key and the file.
+
+**AUTHENTICATION FAILED?**
+- The token was rejected (HTTP 401/403). Create a new long-lived token, put it in the config, then press `r`. emon does not retry a rejected token on its own.
+
+**Terminal left in a strange state?**
+- emon restores the terminal on quit, on errors and on SIGTERM/SIGHUP/SIGINT. If a terminal is ever left broken, type `reset` and press Enter.
 
 **History chart empty?**
 - Increase `history_duration` in config

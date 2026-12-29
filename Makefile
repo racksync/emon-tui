@@ -15,7 +15,7 @@ clean:
 	cargo clean
 
 install: release
-	install -m 755 target/release/emon-tui /usr/local/bin/emon-tui
+	install -m 755 target/release/emon /usr/local/bin/emon
 
 help:
 	@echo "emon-tui Makefile"
